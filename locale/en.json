@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "QwenWork",
+    "description": "QwenWork model provider for DSH: account and quota, credits, identity switching, model selection, images and auto-continue, plus a recorded desktop-client request fingerprint.",
+    "detail": "docs/DETAIL.md"
+  }
+}

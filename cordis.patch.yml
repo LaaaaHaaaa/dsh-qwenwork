@@ -1,0 +1,7 @@
+# 挂载 dsh-qwenwork（千问办公模型提供方）。
+#
+# 重要：本插件与 dsh-qwenwork-connect 注册同名 provider（qwenwork / qwenwork-intl），
+# 二选一启用，否则会重复注册。若之前装过 dsh-qwenwork-connect，请在插件页停用它。
+- insert:
+    - id: llm-qwenwork
+      name: dsh-qwenwork

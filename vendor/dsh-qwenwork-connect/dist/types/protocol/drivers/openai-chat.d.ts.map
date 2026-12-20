@@ -1,0 +1,1 @@
+{"version":3,"file":"openai-chat.d.ts","sourceRoot":"","sources":["../../../../src/protocol/drivers/openai-chat.ts"],"names":[],"mappings":"AAAA;;;GAGG;AAOH,OAAO,KAAK,EAQV,cAAc,EACf,MAAM,YAAY,CAAC;AAEpB,eAAO,MAAM,4BAA4B,yBAAyB,CAAC;AAqMnE,eAAO,MAAM,gBAAgB,EAAE,cAqD9B,CAAC"}

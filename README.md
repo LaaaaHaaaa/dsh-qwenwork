@@ -1,0 +1,46 @@
+# dsh-qwenwork
+
+千问办公（QwenWork）的 DSH 模型提供方：账号/额度、积分消耗、身份切换、模型选择、
+发送图片、自动续跑、联网搜索，并新增**桌面客户端特征模拟 + 本地留痕**、
+**任务中心**（浏览器任务发起 / 查奖 / 古茗抽咖啡活动提示）、
+**多账号登录 + 自动选号 + 登录保活**。
+
+## 安装
+
+```powershell
+git clone <仓库地址> dsh-qwenwork
+cd dsh-qwenwork
+npm install
+dsh plugin --profile web add (Resolve-Path .).Path
+```
+
+然后在 **插件** 页启用 `dsh-qwenwork`；如装过 `dsh-qwenwork-connect` 请先停用它
+（同名 provider，二选一）。详细见 [INSTALL.md](./INSTALL.md)。
+
+## 结构
+
+| 路径 | 作用 |
+| --- | --- |
+| `src/index.js` | Host 入口：组装 vendor 的 SiteRuntime / LlmAdapter / 路由 / 自动续跑 / 联网搜索，并注入特征化 fetch |
+| `src/fingerprint.js` | 特征层：请求头补齐、稳定设备指纹、留痕（环状缓冲 + JSONL） |
+| `src/config.js` | 配置 schema 与面板补丁校验 |
+| `src/routes.js` | `/plugins/dsh-qwenwork/fingerprint*` 只读 / 保存 / 测试接口 |
+| `src/tasks.js` / `src/task-routes.js` | 任务中心：官方营销接口客户端 + `/plugins/dsh-qwenwork/task-center*` 路由 |
+| `src/account-pool.js` / `src/account-routes.js` | 多账号池：凭据分账号存储、自动选号排序、后台保活、`/plugins/dsh-qwenwork/accounts*` 路由 |
+| `src/launcher.js` | 唤起千问办公客户端：仅放行插件自建的官方内部协议链接（无 shell 拼接） |
+| `vendor/dsh-qwenwork-connect/` | 内嵌协议与界面实现（MIT，已改路由前缀为 `/plugins/dsh-qwenwork`） |
+| `client.js` | 由 `tools/build-client.mjs` 从 vendor 客户端 bundle 派生（含下载入口、「任务中心」与「多账号」标签） |
+| `tools/` | 派生脚本与特征面板源码片段 |
+
+## 开发
+
+```powershell
+node tools/build-client.mjs
+node test/validate.mjs && node test/account-pool-mock.mjs && node test/accountpool-ui-render.mjs && node test/task-center-mock.mjs && node test/client-sandbox.mjs
+```
+
+## 许可
+
+MIT。协议与界面主体派生自 dsh-qwenwork-connect（MIT，作者 AaIchhe），
+本项目重做插件标识与路由前缀并新增特征层、任务中心与多账号/保活层；
+第三方声明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。

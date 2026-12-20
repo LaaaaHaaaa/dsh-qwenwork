@@ -1,0 +1,1 @@
+{"version":3,"file":"openai-common.d.ts","sourceRoot":"","sources":["../../../../src/protocol/drivers/openai-common.ts"],"names":[],"mappings":"AAEA,OAAO,KAAK,EAAE,eAAe,EAAE,eAAe,EAAE,MAAM,YAAY,CAAC;AAEnE,wBAAgB,YAAY,CAAC,IAAI,EAAE,eAAe,GAAG,MAAM,CAE1D;AAED,sFAAsF;AACtF,wBAAgB,gBAAgB,CAAC,GAAG,EAAE,OAAO,EAAE,GAAG,EAAE,MAAM,GAAG,WAAW,GAAG,eAAe,GAAG,IAAI,CAuBhG"}
