@@ -8,7 +8,7 @@
 ## 安装
 
 ```powershell
-git clone <仓库地址> dsh-qwenwork
+git clone https://github.com/LaaaaHaaaa/dsh-qwenwork.git
 cd dsh-qwenwork
 npm install
 dsh plugin --profile web add (Resolve-Path .).Path
