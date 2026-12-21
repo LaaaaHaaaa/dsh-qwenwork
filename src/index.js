@@ -43,6 +43,8 @@ import {
   pathnameOf,
   sendJson,
 } from './routes.js';
+import { withModelModalitiesAdapter } from './model-modalities.js';
+import { createModelInputRoutes } from './model-routes.js';
 
 export const name = 'llm-qwenwork';
 export const inject = ['llm'];
@@ -107,8 +109,9 @@ export function apply(ctx, config) {
   const publishModelsChanged = (siteId) => {
     try {
       directoryHandle?.replace?.(directoryEntries);
-      if (siteId !== undefined) {
-        const provider = runtimes.get(siteId)?.site.provider;
+      const changed = siteId === undefined ? [...runtimes.keys()] : [siteId];
+      for (const id of changed) {
+        const provider = runtimes.get(id)?.site.provider;
         if (provider !== undefined) ctx.emit('llm/models-updated', provider);
       }
     } catch (error) {
@@ -164,6 +167,7 @@ export function apply(ctx, config) {
         getFs: () => ctx.get?.('fs'),
       });
 
+      withModelModalitiesAdapter(adapter, { runtimes, readConfig: readPlainConfig });
       const releaseAdapter = ctx.llm.registerAdapter(providers, adapter);
       let releaseDirectory;
       try {
@@ -176,6 +180,9 @@ export function apply(ctx, config) {
 
       ctx.on('loader/volatile-update', (paths) => {
         if (paths.some((segments) => segments[0] === 'retry')) releaseAdapter.replace(providers);
+        if (paths.some((segments) => segments[0] === 'inputModalities')) {
+          publishModelsChanged();
+        }
       });
       ctx.effect(
         () => () => {
@@ -253,6 +260,15 @@ export function apply(ctx, config) {
       accountPool,
       logger: ctx.logger,
     });
+    const modelInputsHandler = createModelInputRoutes({
+      rootCtx: ctx,
+      getConfig: readPlainConfig,
+      getModels: (siteId) => {
+        const runtime = runtimes.get(siteId);
+        if (runtime === undefined) return [];
+        return runtime.allModels().map((entry) => ({ id: entry.id, supportsImages: entry.supportsImages }));
+      },
+    });
 
     registerPanelRoutes(webCtx, {
       rootCtx: ctx,
@@ -260,7 +276,7 @@ export function apply(ctx, config) {
       runtimes,
       onModelsChanged: publishModelsChanged,
       logger: ctx.logger,
-    }, fingerprintHandler, taskHandler, accountHandler);
+    }, fingerprintHandler, taskHandler, accountHandler, modelInputsHandler);
   });
 
   // —— 联网搜索 与 自动续跑 ——
@@ -289,7 +305,7 @@ export function apply(ctx, config) {
  * 注册统一前缀 /plugins/dsh-qwenwork：
  * 先交给特征路由（命中 /fingerprint* 则处理），否则转 vendored 面板路由。
  */
-function registerPanelRoutes(webCtx, deps, fingerprintHandler, taskHandler, accountHandler) {
+function registerPanelRoutes(webCtx, deps, fingerprintHandler, taskHandler, accountHandler, modelInputsHandler) {
   const webServer = webCtx.get?.('webServer') ?? webCtx.webServer;
   if (webServer === undefined || typeof webServer.register !== 'function') return;
   const panelHandler = createPluginRoutesHandler(deps);
@@ -302,6 +318,9 @@ function registerPanelRoutes(webCtx, deps, fingerprintHandler, taskHandler, acco
         return;
       }
       if (accountHandler !== undefined && (await accountHandler(req, res, peer)) === true) {
+        return;
+      }
+      if (modelInputsHandler !== undefined && (await modelInputsHandler(req, res, peer)) === true) {
         return;
       }
     } catch (error) {

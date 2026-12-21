@@ -3,7 +3,7 @@
 千问办公（QwenWork）的 DSH 模型提供方：账号/额度、积分消耗、身份切换、模型选择、
 发送图片、自动续跑、联网搜索，并新增**桌面客户端特征模拟 + 本地留痕**、
 **任务中心**（浏览器任务发起 / 查奖 / 古茗抽咖啡活动提示）、
-**多账号登录 + 自动选号 + 登录保活**。
+**多账号登录 + 自动选号 + 登录保活**、**逐模型输入类型（文字 / 图片）与全选 / 全不选**。
 
 ## 安装
 
@@ -27,16 +27,17 @@ dsh plugin --profile web add (Resolve-Path .).Path
 | `src/routes.js` | `/plugins/dsh-qwenwork/fingerprint*` 只读 / 保存 / 测试接口 |
 | `src/tasks.js` / `src/task-routes.js` | 任务中心：官方营销接口客户端 + `/plugins/dsh-qwenwork/task-center*` 路由 |
 | `src/account-pool.js` / `src/account-routes.js` | 多账号池：凭据分账号存储、自动选号排序、后台保活、`/plugins/dsh-qwenwork/accounts*` 路由 |
+| `src/model-modalities.js` / `src/model-routes.js` | 逐模型输入类型：配置读写、有效能力解析、adapter 装饰与 `/plugins/dsh-qwenwork/model-inputs` 路由 |
 | `src/launcher.js` | 唤起千问办公客户端：仅放行插件自建的官方内部协议链接（无 shell 拼接） |
 | `vendor/dsh-qwenwork-connect/` | 内嵌协议与界面实现（MIT，已改路由前缀为 `/plugins/dsh-qwenwork`） |
-| `client.js` | 由 `tools/build-client.mjs` 从 vendor 客户端 bundle 派生（含「账号与额度」「模型」「任务中心」「高级设置」四个标签；下载入口、PAT 与多身份在「账号与额度」的更多设置中） |
+| `client.js` | 由 `tools/build-client.mjs` 从 vendor 客户端 bundle 派生（含「账号与额度」「模型」「任务中心」「高级设置」四个标签；模型页带输入类型勾选与全选 / 全不选；下载入口、PAT 与多身份在「账号与额度」的更多设置中） |
 | `tools/` | 派生脚本与特征面板源码片段 |
 
 ## 开发
 
 ```powershell
 node tools/build-client.mjs
-node test/validate.mjs && node test/account-pool-mock.mjs && node test/accountpool-ui-render.mjs && node test/task-center-mock.mjs && node test/client-sandbox.mjs
+node test/validate.mjs && node test/model-modalities-mock.mjs && node test/models-ui-render.mjs && node test/model-inputs-panel.mjs && node test/account-pool-mock.mjs && node test/accountpool-ui-render.mjs && node test/task-center-mock.mjs && node test/client-sandbox.mjs
 ```
 
 ## 许可

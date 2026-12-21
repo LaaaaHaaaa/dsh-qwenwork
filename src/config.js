@@ -260,6 +260,15 @@ export const Config = z.object({
     .default({})
     .volatile()
     .description('按站点记录已停用的模型 key'),
+  inputModalities: z
+    .dict(
+      z.dict(
+        z.array(z.union([z.const('text'), z.const('image')])).min(1),
+      ),
+    )
+    .default({})
+    .volatile()
+    .description('按站点、模型 key 记录输入类型（text / image）；未记录的模型沿用上游声明'),
   generation: z
     .object({
       maxOutputTokens: z.number().default(baseDefaults.generation.maxOutputTokens),

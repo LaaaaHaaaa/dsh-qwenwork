@@ -140,6 +140,17 @@ check(
 check('账号池有自动选号排序', accountPoolSrc.includes('rankPool') && accountPoolSrc.includes('AT_RISK_WINDOW_MS'));
 check('账号池有后台保活定时器', accountPoolSrc.includes('KEEPALIVE_INTERVAL_MS') && accountPoolSrc.includes('setInterval'));
 
+// 逐模型输入类型（文字 / 图片）与全选 / 全不选
+check('src 含输入类型模块', fs.existsSync(path.join(root, 'src', 'model-modalities.js')) && fs.existsSync(path.join(root, 'src', 'model-routes.js')));
+check('client 有输入类型组件与文案', client.includes('function ModelInputTypes(') && client.includes('mqInputTypes: "输入类型"') && client.includes('mqSelectAll: "全选"') && client.includes('mqSelectNone: "全不选"') && client.includes('mqText: "Text"') && client.includes('mqSelectNone: "Deselect all"'));
+check('client 接入批量启停与输入类型保存', client.includes('onBatchToggle: handleBatchToggleModel') && client.includes('onInputModalitiesChange: handleInputModalitiesChange') && client.includes('var MODEL_INPUTS_PATH = `${ROUTE_PREFIX}/model-inputs`;'));
+check('切换站点作废进行中的输入类型保存', client.includes('inputTypesSaveRef.current?.abort()') && client.includes('inputTypesSaveRef.current = controller;') && client.includes('body: { site, updates }, signal: controller.signal })') && client.includes('if (controller.signal.aborted || inputTypesSiteRef.current !== site'));
+check('client 输入类型使用语义令牌与可访问标签', client.includes('.dp2-model-input-types {') && client.includes('dp2-model-input-choice') && client.includes('mqModelTypesAria') && !/rgba?\(/.test(client.slice(client.indexOf('.dp2-model-input-types {'), client.indexOf('.dp2-model-input-types {') + 2400)));
+check('输入类型测试存在', fs.existsSync(path.join(root, 'test', 'model-modalities-mock.mjs')) && fs.existsSync(path.join(root, 'test', 'models-ui-render.mjs')) && fs.existsSync(path.join(root, 'test', 'model-inputs-panel.mjs')));
+const modalitiesSrc = fs.readFileSync(path.join(root, 'src', 'model-modalities.js'), 'utf8');
+check('输入类型按站点隔离且拒绝未知站点', modalitiesSrc.includes('isKnownSite') && modalitiesSrc.includes('MODEL_MODALITIES_CONFIG_KEY'));
+check('输入类型写回不丢其他配置', modalitiesSrc.includes('return { ok: true, patch: { ...raw, [MODEL_MODALITIES_CONFIG_KEY]: next } }'));
+
 // 「在客户端发起」能力
 check('src 含 launcher 模块', fs.existsSync(path.join(root, 'src', 'launcher.js')));
 const launcherSrc = fs.readFileSync(path.join(root, 'src', 'launcher.js'), 'utf8');

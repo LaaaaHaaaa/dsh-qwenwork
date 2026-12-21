@@ -1699,6 +1699,81 @@ var PROVIDER_UI_STYLES = `/* dsh-provider-ui v2 (2026-12-15.1) \u2014 AUTO-GENER
     gap: 6px;
   }
 
+  .dp2-model-row-trailing {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .dp2-model-input-types {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    color: var(--dpui-muted);
+    font-size: var(--dpui-fs-xs);
+    line-height: 18px;
+  }
+
+  .dp2-model-input-types:disabled {
+    opacity: 0.56;
+  }
+
+  .dp2-model-input-types-label {
+    float: left;
+    margin: 0;
+    padding: 0;
+  }
+
+  .dp2-model-input-choices {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+
+  .dp2-model-input-choice {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    min-height: 24px;
+    padding: 0 2px;
+    border-radius: var(--dpui-r-xs);
+    color: var(--dpui-text);
+    cursor: pointer;
+  }
+
+  .dp2-model-input-choice:hover {
+    background: var(--dpui-hover);
+  }
+
+  .dp2-model-input-choice input {
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    accent-color: var(--dpui-accent);
+    cursor: inherit;
+  }
+
+  .dp2-model-input-types:disabled .dp2-model-input-choice,
+  .dp2-model-input-types:disabled input {
+    cursor: not-allowed;
+  }
+
+  .dp2-model-input-types:disabled .dp2-model-input-choice:hover {
+    background: transparent;
+  }
+
+  .dp2-model-types-hint {
+    margin: -2px 0 0;
+    color: var(--dpui-muted);
+    font-size: var(--dpui-fs-xs);
+    line-height: 1.5;
+  }
+
   /* --- src/patterns/quota/quota.css --- */
   /* Progress bars */
   .dp2-quota-bar,
@@ -3132,6 +3207,7 @@ var LOGOUT_PATH = `${ROUTE_PREFIX}/logout`;
 var IDENTITIES_PATH = `${ROUTE_PREFIX}/identities`;
 var IDENTITIES_SWITCH_PATH = `${ROUTE_PREFIX}/identities/switch`;
 var MODELS_TOGGLE_PATH = `${ROUTE_PREFIX}/models/toggle`;
+var MODEL_INPUTS_PATH = `${ROUTE_PREFIX}/model-inputs`;
 var SETTINGS_PATH = `${ROUTE_PREFIX}/settings`;
 var DATA_POLICY_PATH = `${ROUTE_PREFIX}/data-policy`;
 var PING_PATH = `${ROUTE_PREFIX}/ping`;
@@ -3300,6 +3376,16 @@ var zh = {
   settingsSaveFailed: "\u4FDD\u5B58\u8BBE\u7F6E\u5931\u8D25",
 
   tabModels: "\u6A21\u578B",
+  mqInputTypes: "输入类型",
+  mqModelTypesAria: "{name} 输入类型",
+  mqText: "文字",
+  mqImage: "图片",
+  mqSelectAll: "全选",
+  mqSelectNone: "全不选",
+  mqInputHint: "「全选 / 全不选」启用或停用当前筛选出的模型；「输入类型」按模型独立保存文字 / 图片（至少勾选一种）。",
+  mqTypesLoadFailed: "输入类型读取失败",
+  mqTypesSaveFailed: "输入类型保存失败",
+
   tabAdvanced: "\u9AD8\u7EA7\u8BBE\u7F6E",
   tabAccounts: "账号与额度",
   apTitle: "账号与自动选号",
@@ -3523,6 +3609,16 @@ var en = {
   settingsSaveFailed: "Failed to save settings",
 
   tabModels: "Models",
+  mqInputTypes: "Input types",
+  mqModelTypesAria: "{name} input types",
+  mqText: "Text",
+  mqImage: "Image",
+  mqSelectAll: "Select all",
+  mqSelectNone: "Deselect all",
+  mqInputHint: "Select all / Deselect all enables or disables the models matching the current search. Input types are saved per model; keep at least one checked.",
+  mqTypesLoadFailed: "Could not load input types",
+  mqTypesSaveFailed: "Could not save input types",
+
   tabAdvanced: "Advanced",
   tabAccounts: "Accounts & quota",
   apTitle: "Accounts & auto selection",
@@ -4387,8 +4483,20 @@ function IdentitiesSection(props) {
 
 // src/client/components/ModelsSection.tsx
 var import_jsx_runtime18 = require("react/jsx-runtime");
+function ModelInputTypes({ model, t, busy, onChange }) {
+  const h = require("react").createElement;
+  const values = Array.isArray(model.inputModalities) ? model.inputModalities : ["text"];
+  return h("fieldset", { className: "dp2-model-input-types", disabled: Boolean(busy), "aria-label": t("mqModelTypesAria").replace("{name}", model.name) },
+    h("legend", { className: "dp2-model-input-types-label" }, t("mqInputTypes")),
+    h("div", { className: "dp2-model-input-choices" }, [["text", "mqText"], ["image", "mqImage"]].map(([kind, key]) => h("label", { key: kind, className: "dp2-model-input-choice" },
+      h("input", { type: "checkbox", checked: values.includes(kind), disabled: Boolean(busy) || (values.length === 1 && values.includes(kind)), onChange: (event) => onChange(kind, event.target.checked), "aria-label": t(key) + " - " + model.name }),
+      h("span", null, t(key))
+    )))
+  );
+}
+
 function ModelsSection(props) {
-  const { models, refreshing, onRefresh, onToggle, t } = props;
+  const { models, refreshing, onRefresh, onToggle, onBatchToggle, inputModalities = {}, inputTypesBusy = false, onInputModalitiesChange, t } = props;
   const enabledIds = models.filter((m) => m.enabled !== false).map((m) => m.id);
   const byId = new Map(models.map((m) => [m.id, m]));
   const items = models.map((model) => {
@@ -4396,16 +4504,25 @@ function ModelsSection(props) {
     if (model.promotionBadge) tags.push({ label: model.promotionBadge, tone: "ok" });
     if (model.isDefault) tags.push({ label: t("badgeDefault"), tone: "brand" });
     const specs = modelSpecs(model, t);
+    const explicit = inputModalities[model.id];
+    const types = Array.isArray(explicit) && explicit.length > 0 ? explicit : model.supportsImages === true ? ["text", "image"] : ["text"];
     return {
       id: model.id,
       name: model.name,
       meta: specs !== "" ? specs : void 0,
-      tags: tags.length > 0 ? tags : void 0
+      tags: tags.length > 0 ? tags : void 0,
+      inputModalities: types
     };
   });
-  return /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
-    ModelList,
-    {
+  const changeTypes = (model, kind, nextChecked) => {
+    if (!onInputModalitiesChange) return;
+    const next = ["text", "image"].filter((item) => item === kind ? nextChecked : model.inputModalities.includes(item));
+    if (next.length === 0) return;
+    void onInputModalitiesChange([{ model: model.id, inputModalities: next }]);
+  };
+  return require("react").createElement(require("react").Fragment, null,
+    require("react").createElement("p", { className: "dp2-model-types-hint" }, t("mqInputHint")),
+    require("react").createElement(ModelList, {
       models: items,
       enabledIds,
       searchable: true,
@@ -4417,11 +4534,15 @@ function ModelsSection(props) {
       refreshLabel: t("refresh"),
       refreshingLabel: t("refreshing"),
       clearLabel: t("clear"),
+      onBatchToggle,
+      enableAllLabel: t("mqSelectAll"),
+      disableAllLabel: t("mqSelectNone"),
+      renderActions: onInputModalitiesChange ? (model) => require("react").createElement(ModelInputTypes, { model, t, busy: inputTypesBusy, onChange: (kind, next) => changeTypes(model, kind, next) }) : undefined,
       onToggle: (id, enabled) => {
         const target = byId.get(id);
         if (target) onToggle(target, enabled);
       }
-    }
+    })
   );
 }
 
@@ -4698,6 +4819,39 @@ function SitePanel(props) {
   const [logoutBusy, setLogoutBusy] = (0, import_react15.useState)(false);
   const [identitiesBusy, setIdentitiesBusy] = (0, import_react15.useState)(false);
   const [toggleError, setToggleError] = (0, import_react15.useState)(null);
+  const [inputTypePrefs, setInputTypePrefs] = (0, import_react15.useState)({});
+  const [inputTypesBusy, setInputTypesBusy] = (0, import_react15.useState)(false);
+  const inputTypesBusyRef = (0, import_react15.useRef)(false);
+  const inputTypesSiteRef = (0, import_react15.useRef)(activeSite);
+  inputTypesSiteRef.current = activeSite;
+  const inputTypesRequestRef = (0, import_react15.useRef)(0);
+  const inputTypesSaveRef = (0, import_react15.useRef)(null);
+  const [inputTypesError, setInputTypesError] = (0, import_react15.useState)(null);
+  (0, import_react15.useEffect)(() => {
+    let live = true;
+    const controller = new AbortController();
+    const token = ++inputTypesRequestRef.current;
+    // Leaving the site cancels an in-flight save so the new site is never
+    // left disabled by a request that can no longer report back here.
+    inputTypesSaveRef.current?.abort();
+    inputTypesSaveRef.current = null;
+    // The aborted save settles later; release the guard now so a click on the
+    // new site is not silently dropped while that rejection is still pending.
+    inputTypesBusyRef.current = false;
+    setInputTypesBusy(false);
+    setInputTypePrefs({});
+    setInputTypesError(null);
+    requestJson(MODEL_INPUTS_PATH, { siteId: activeSite, signal: controller.signal })
+      .then((result) => {
+        if (!live || token !== inputTypesRequestRef.current || inputTypesSiteRef.current !== activeSite) return;
+        const source = result && result.inputModalities;
+        if (source && typeof source === "object" && !Array.isArray(source)) setInputTypePrefs(source);
+      })
+      .catch((error) => {
+        if (live && !controller.signal.aborted && token === inputTypesRequestRef.current && inputTypesSiteRef.current === activeSite) setInputTypesError(t("mqTypesLoadFailed") + ": " + errorMessage(error));
+      });
+    return () => { live = false; controller.abort(); };
+  }, [activeSite]);
   const [modelOverrides, setModelOverrides] = (0, import_react15.useState)(
     () => /* @__PURE__ */ new Map()
   );
@@ -4770,6 +4924,56 @@ function SitePanel(props) {
     applyOverrides(next);
     void flushModelToggles();
   };
+  const handleBatchToggleModel = (ids, enabled) => {
+    setToggleError(null);
+    const next = new Map(overridesRef.current);
+    for (const id of ids) next.set(id, enabled);
+    applyOverrides(next);
+    void flushModelToggles();
+  };
+  const handleInputModalitiesChange = async (updates) => {
+    if (inputTypesBusyRef.current) return;
+    const site = activeSite;
+    const token = ++inputTypesRequestRef.current;
+    const controller = new AbortController();
+    inputTypesSaveRef.current = controller;
+    inputTypesBusyRef.current = true;
+    setInputTypesBusy(true);
+    setInputTypesError(null);
+    const previous = inputTypePrefs;
+    setInputTypePrefs((current) => {
+      const next = { ...current };
+      for (const update of updates) next[update.model] = update.inputModalities;
+      return next;
+    });
+    try {
+      const result = await requestJson(MODEL_INPUTS_PATH, { body: { site, updates }, signal: controller.signal });
+      const saved = result && result.inputModalities;
+      if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error(t("requestFailed"));
+      if (inputTypesSiteRef.current !== site || token !== inputTypesRequestRef.current) return;
+      setInputTypePrefs((current) => {
+        const next = { ...current };
+        for (const update of updates) {
+          const value = saved[update.model];
+          if (Array.isArray(value)) next[update.model] = value;
+          else delete next[update.model];
+        }
+        return next;
+      });
+    } catch (error) {
+      if (controller.signal.aborted || inputTypesSiteRef.current !== site || token !== inputTypesRequestRef.current) return;
+      setInputTypePrefs(previous);
+      setInputTypesError(t("mqTypesSaveFailed") + ": " + errorMessage(error));
+    } finally {
+      // Only the save that still owns the slot may clear the busy state: a site
+      // switch already released it, and a newer save may be in flight by now.
+      if (inputTypesSaveRef.current === controller) {
+        inputTypesSaveRef.current = null;
+        inputTypesBusyRef.current = false;
+        setInputTypesBusy(false);
+      }
+    }
+  };
   const refreshStatus = (0, import_react15.useCallback)(
     () => fetchSiteStatus(activeSite, { force: true, errorPrefix: t("requestFailed") }),
     [activeSite, t]
@@ -4799,6 +5003,7 @@ function SitePanel(props) {
   const signedIn = state?.status === "signed-in";
   const modelsContent = /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)(Stack, { gap: "10px", children: [
     toggleError ? /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(Notice, { kind: "error", children: toggleError }) : null,
+    inputTypesError ? /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(Notice, { kind: "error", children: inputTypesError }) : null,
     state?.error ? /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(Notice, { kind: "warn", children: state.error.message }) : null,
     state === null ? /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(Caption, { children: t("loading") }) : /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
       ModelsSection,
@@ -4809,6 +5014,10 @@ function SitePanel(props) {
           void handleRefresh();
         },
         onToggle: handleToggleModel,
+        onBatchToggle: handleBatchToggleModel,
+        inputModalities: inputTypePrefs,
+        inputTypesBusy: inputTypesBusy,
+        onInputModalitiesChange: handleInputModalitiesChange,
         t
       }
     )
