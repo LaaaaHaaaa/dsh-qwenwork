@@ -1,18 +1,42 @@
 /**
- * 在派生后的 client.js 上加入「多账号」标签页：
- *  1. 在 zh/en 词典中补充多账号面板文案
- *  2. 在 SettingsTabs 的 tabs 数组里，于「账号与额度」与「模型」之间插入 accounts 标签
- *     （content 为 AccountPoolPanel，由 accountpool-client-snippet.js 提供）
- * 幂等：已打补丁则跳过。
+ * 在派生后的 client.js 上合并「账号与额度」标签页：
+ *  1. 用账号池页面替换原来只展示原插件当前账号的 account 标签，额度也在这个页面展示
+ *  2. 在 zh/en 词典中补充账号、额度与其它登录方式文案
+ *  3. 修复共用主按钮的悬浮 / 按下态：覆盖通用 hover 的背景，保留主按钮的文字对比度
+ * 幂等：已打补丁的部分跳过。
  */
 
 const ZH_ANCHOR = '  tabAdvanced: "\\u9AD8\\u7EA7\\u8BBE\\u7F6E",';
 const ZH_ADD = `
-  tabAccounts: "多账号",
-  apTitle: "多账号与自动选号",
+  tabAccounts: "账号与额度",
+  apTitle: "账号与自动选号",
   apSiteCn: "国内版",
   apSiteIntl: "国际版",
-  apDesc: "可登录多个千问办公账号；插件按积分情况自动选择花费最合适的账号，并在后台自动续期保活登录令牌。",
+  apDesc: "登录并管理多个千问办公账号，查看当前账号额度和每个账号的余额；按积分情况自动选号，并在后台自动续期保活登录令牌。",
+  apQuotaHeading: "当前账号额度",
+  apQuotaWait: "正在读取当前账号额度…",
+  apQuotaEmpty: "暂无可用账号。添加账号后，这里会显示当前使用的账号额度。",
+  apQuotaUnavailable: "暂时无法读取当前账号额度",
+  apQuotaRetry: "重新读取额度",
+  apQuotaReset: "下次重置：{time}",
+  apQuotaSite: "使用页面右上角的站点切换查看不同站点；{site} 分开管理。",
+  apCreditsUnit: "积分",
+  apPercentRemaining: "剩余 {percent}%",
+  apAtRiskHint: "其中 {amount} 积分为临期积分，将优先使用。",
+  apAccountsCount: "已保存账号（{n}）",
+  apMoreOptions: "更多登录与身份设置",
+  apMoreOptionsHint: "PAT 登录、下载桌面客户端，或切换当前账号的多重身份。",
+  apMoreOptionsHide: "收起更多设置",
+  apPatHeading: "使用 PAT 登录",
+  apPatHint: "为当前站点添加一个用个人访问令牌登录的账号。",
+  apPatPlaceholder: "输入 Personal Access Token（PAT）",
+  apPatSubmit: "用 PAT 添加账号",
+  apPatBusy: "正在验证…",
+  apPatFailed: "PAT 登录失败",
+  apPatOk: "已通过 PAT 添加账号",
+  apDownloadClient: "下载千问办公客户端",
+  apDownloadHint: "尚未安装桌面客户端？先下载安装，再回来添加账号。",
+  apDownloadAction: "前往下载页",
   apRefreshNow: "立即刷新余额并续期",
   apAddAccount: "添加账号",
   apModeAuto: "自动选号",
@@ -73,11 +97,35 @@ const ZH_ADD = `
 
 const EN_ANCHOR = '  tabAdvanced: "Advanced",';
 const EN_ADD = `
-  tabAccounts: "Accounts",
-  apTitle: "Multi-account & auto selection",
+  tabAccounts: "Accounts & quota",
+  apTitle: "Accounts & auto selection",
   apSiteCn: "CN",
   apSiteIntl: "Global",
-  apDesc: "Sign in to multiple QwenWork accounts; the plugin automatically picks the account whose credits are best to spend and keeps every login alive in the background.",
+  apDesc: "Sign in and manage multiple QwenWork accounts. View the current quota and every account balance; auto selection picks the account whose credits are best to spend and keeps every login alive.",
+  apQuotaHeading: "Current account quota",
+  apQuotaWait: "Loading the current account quota…",
+  apQuotaEmpty: "No available account. Add an account to see its quota here.",
+  apQuotaUnavailable: "Unable to load the current account quota",
+  apQuotaRetry: "Reload quota",
+  apQuotaReset: "Next reset: {time}",
+  apQuotaSite: "Use the site switcher at the top right of the page; {site} are managed separately.",
+  apCreditsUnit: "credits",
+  apPercentRemaining: "{percent}% remaining",
+  apAtRiskHint: "{amount} credits are expiring soon and will be used first.",
+  apAccountsCount: "Saved accounts ({n})",
+  apMoreOptions: "More sign-in & identity settings",
+  apMoreOptionsHint: "Sign in with a PAT, download the desktop client, or switch identities for the current account.",
+  apMoreOptionsHide: "Hide more settings",
+  apPatHeading: "Sign in with a PAT",
+  apPatHint: "Add an account for this site using a Personal Access Token.",
+  apPatPlaceholder: "Enter a Personal Access Token (PAT)",
+  apPatSubmit: "Add account with PAT",
+  apPatBusy: "Verifying…",
+  apPatFailed: "PAT sign-in failed",
+  apPatOk: "Account added with a PAT",
+  apDownloadClient: "Download QwenWork desktop",
+  apDownloadHint: "No desktop client yet? Install it first, then come back to add an account.",
+  apDownloadAction: "Go to download",
   apRefreshNow: "Refresh balances & renew now",
   apAddAccount: "Add account",
   apModeAuto: "Auto select",
@@ -136,6 +184,27 @@ const EN_ADD = `
   apRemainHM: "{h}h {m}m left",
   apRemainM: "{m}m left",`;
 
+const LEGACY_ACCOUNT_TAB = `        {
+          id: "account",
+          label: t("tabAccount"),
+          icon: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(AccountTabIcon, {}),
+          content: accountContent
+        },
+`;
+
+const ACCOUNTS_TAB = `        {
+          id: "accounts",
+          label: t("tabAccounts"),
+          icon: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(AccountPoolTabIcon, {}),
+          content: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(AccountPoolPanel, {
+            t,
+            siteId: activeSite,
+            runtimeState: state,
+            onRefreshRuntime: refreshStatus
+          })
+        },
+`;
+
 const TABS_ANCHOR = `        {
           id: "models",
           label: t("tabModels"),
@@ -143,13 +212,31 @@ const TABS_ANCHOR = `        {
           content: modelsContent
         },`;
 
-const TABS_NEW = `        {
-          id: "accounts",
-          label: t("tabAccounts"),
-          icon: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(AccountPoolTabIcon, {}),
-          content: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(AccountPoolPanel, { t })
-        },
-${TABS_ANCHOR}`;
+// 只在插件自己的按钮上修：通用 hover 的背景优先级高于主按钮默认态，会把白字
+// 放在近白底上看不清。显式恢复主按钮的 accent/on-accent，并同时覆盖按下态。
+const PRIMARY_HOVER_ANCHOR = `  .dp2-button[data-variant="primary"]:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }`;
+const PRIMARY_HOVER_FIXED = `  .dp2-button[data-variant="primary"]:hover:not(:disabled) {
+    background: var(--dpui-accent);
+    border-color: transparent;
+    color: var(--dpui-on-accent);
+    filter: brightness(1.06);
+  }
+
+  .dp2-button[data-variant="primary"]:active:not(:disabled) {
+    background: var(--dpui-accent);
+    border-color: transparent;
+    color: var(--dpui-on-accent);
+    filter: brightness(0.94);
+  }`;
+
+export function patchPrimaryButtonStyles(bundleText) {
+  if (bundleText.includes('.dp2-button[data-variant="primary"]:active:not(:disabled)')) {
+    return bundleText;
+  }
+  return replaceOnce(bundleText, PRIMARY_HOVER_ANCHOR, PRIMARY_HOVER_FIXED, 'primary hover');
+}
 
 function replaceOnce(source, from, to, label) {
   const i = source.indexOf(from);
@@ -160,11 +247,31 @@ function replaceOnce(source, from, to, label) {
 
 export function patchClientForAccounts(bundleText) {
   if (bundleText.includes('tabAccounts:')) {
-    return { text: bundleText, changed: false };
+    let current = bundleText;
+    if (!current.includes('tabAccounts: "账号与额度",')) {
+      current = current.replace('tabAccounts: "多账号",', 'tabAccounts: "账号与额度",')
+        .replace('tabAccounts: "Accounts",', 'tabAccounts: "Accounts & quota",');
+    }
+    const fixed = patchPrimaryButtonStyles(current);
+    return { text: fixed, changed: fixed !== bundleText };
   }
-  let out = bundleText;
+  let out = bundleText.replace('  tabAccount: "\\u8D26\\u53F7\\u4E0E\\u989D\\u5EA6",', '')
+    .replace('  tabAccount: "Account & Quota",', '');
+  out = patchPrimaryButtonStyles(out);
   out = replaceOnce(out, ZH_ANCHOR, ZH_ANCHOR + ZH_ADD, 'zh tabAdvanced');
   out = replaceOnce(out, EN_ANCHOR, EN_ANCHOR + EN_ADD, 'en tabAdvanced');
-  out = replaceOnce(out, TABS_ANCHOR, TABS_NEW, 'tabs models');
-  return { text: out, changed: true };
+  out = replaceOnce(out, LEGACY_ACCOUNT_TAB, ACCOUNTS_TAB, 'legacy account tab');
+  // 只保留账号池的主渲染入口，避免旧账号区仍在首屏被加载（其重复的登录按钮
+  // 以及一次性凭证状态不应再出现在模型页也在用的 SitePanel 里）。
+  if (out.includes('const accountContent = ')) {
+    const start = out.indexOf('  const accountContent = ');
+    const end = out.indexOf('  const modelsContent = ', start);
+    if (start >= 0 && end > start) out = out.slice(0, start) + out.slice(end);
+  }
+  // 账号页已是唯一的登录入口；仅保留旧页面用来托管模型的默认字段。
+  out = out.replace('const [tab, setTab] = (0, import_react15.useState)("account");', 'const [tab, setTab] = (0, import_react15.useState)("accounts");');
+  // 去掉不再使用的旧页签图标。模型等其它页仍用原来的 tab id 和内容。
+  out = out.replace(/function AccountTabIcon\(\) \{[\s\S]*?(?=function ModelsTabIcon\(\) \{)/, '');
+  out = out.replace(/\}\s*\n\s*var name = "dsh-qwenwork";/, '}\nvar name = "dsh-qwenwork";');
+  return { text: out, changed: out !== bundleText };
 }

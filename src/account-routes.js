@@ -9,7 +9,7 @@
  * 仅允许 owner principal。
  */
 
-import { SITE_IDS } from '../vendor/dsh-qwenwork-connect/dist/core/index.js';
+import { SITE_IDS, normalizeSiteId } from '../vendor/dsh-qwenwork-connect/dist/core/index.js';
 import { pathnameOf, sendJson } from './routes.js';
 
 export const ACCOUNT_ROUTE_PREFIX = '/plugins/dsh-qwenwork/accounts';
@@ -87,7 +87,8 @@ function readJsonBody(req, signal) {
 }
 
 function siteOfValue(value, fallback = 'cn') {
-  return typeof value === 'string' && SITE_IDS.includes(value) ? value : fallback;
+  // 设置页右上角沿用原插件的 intl，而账号池内部使用 cn / intl；把 ai / intl 统一归一化。
+  return normalizeSiteId(value, fallback);
 }
 
 /**

@@ -127,7 +127,8 @@ const accountsTabAnchor = client.indexOf('id: "accounts",');
 const modelsTabAnchor = client.indexOf('id: "models",');
 check('client 有多账号组件', client.includes('function AccountPoolPanel') && client.includes('function AccountPoolTabIcon'));
 check('client 多账号标签在模型之前', accountsTabAnchor > 0 && accountsTabAnchor < modelsTabAnchor);
-check('client 多账号文案 key（zh/en）', client.includes('tabAccounts: "多账号"') && client.includes('tabAccounts: "Accounts"') && client.includes('apTitle: "多账号与自动选号"'));
+check('client 账号与额度合并为一个 tab（zh/en）', client.includes('tabAccounts: "账号与额度"') && client.includes('tabAccounts: "Accounts & quota"') && client.includes('apTitle: "账号与自动选号"') && client.split('id: "accounts",').length === 2 && !client.includes('id: "account",') && !client.includes('const accountContent = '));
+check('client 主按钮 hover 与 active 保持 accent/on-accent 配对', client.includes('.dp2-button[data-variant="primary"]:hover:not(:disabled) {\n    background: var(--dpui-accent);\n    border-color: transparent;\n    color: var(--dpui-on-accent);') && client.includes('.dp2-button[data-variant="primary"]:active:not(:disabled) {\n    background: var(--dpui-accent);\n    border-color: transparent;\n    color: var(--dpui-on-accent);'));
 check('client 多账号请求宿主路由', client.includes('/plugins/dsh-qwenwork/accounts'));
 const accountPoolSrc = fs.readFileSync(path.join(root, 'src', 'account-pool.js'), 'utf8');
 check(

@@ -29,7 +29,7 @@ dsh plugin --profile web add (Resolve-Path .).Path
 | `src/account-pool.js` / `src/account-routes.js` | 多账号池：凭据分账号存储、自动选号排序、后台保活、`/plugins/dsh-qwenwork/accounts*` 路由 |
 | `src/launcher.js` | 唤起千问办公客户端：仅放行插件自建的官方内部协议链接（无 shell 拼接） |
 | `vendor/dsh-qwenwork-connect/` | 内嵌协议与界面实现（MIT，已改路由前缀为 `/plugins/dsh-qwenwork`） |
-| `client.js` | 由 `tools/build-client.mjs` 从 vendor 客户端 bundle 派生（含下载入口、「任务中心」与「多账号」标签） |
+| `client.js` | 由 `tools/build-client.mjs` 从 vendor 客户端 bundle 派生（含「账号与额度」「模型」「任务中心」「高级设置」四个标签；下载入口、PAT 与多身份在「账号与额度」的更多设置中） |
 | `tools/` | 派生脚本与特征面板源码片段 |
 
 ## 开发

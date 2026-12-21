@@ -1,4 +1,4 @@
-// 渲染 client.js 里的 AccountPoolPanel，验证多账号标签页能正常展示账号、余额、保活与需重新登录状态。
+// 渲染 client.js 里的「账号与额度」面板，验证额度、账号、余额、保活与需重新登录状态。
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +7,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const clientPath = path.resolve(here, '..', 'client.js');
 const client = fs.readFileSync(clientPath, 'utf8');
 
-const start = client.indexOf('function AccountPoolPanel({ t }) {');
+const start = client.indexOf('function AccountPoolPanel({ t, siteId = "cn", runtimeState = null, onRefreshRuntime }) {');
 const nameAt = client.indexOf('var name = "dsh-qwenwork";');
 if (start < 0 || nameAt < 0) {
   console.log('ACCOUNTS-UI FAIL: AccountPoolPanel not found');
@@ -15,7 +15,7 @@ if (start < 0 || nameAt < 0) {
 }
 const source = client.slice(start, nameAt).trimEnd();
 
-const zhStart = client.indexOf('  tabAccounts: "多账号",');
+const zhStart = client.indexOf('  tabAccounts: "账号与额度",');
 const enStart = client.indexOf('var en = {');
 const zhBlock = client.slice(zhStart, enStart);
 const dict = {};
@@ -140,7 +140,7 @@ const payload = {
       excludedBy: null,
       lastRefreshAt: now - 3600_000,
       lastRefreshError: null,
-      balance: { ok: true, total: 120, daily: 0, monthly: 100, longterm: 20, atRiskAmount: 10, error: null },
+      balance: { ok: true, total: 120, daily: 10, monthly: 90, longterm: 20, atRiskAmount: 10, error: null },
       token: { expiresAt: new Date(now + 5 * DAY).toISOString(), hasRefreshToken: true, needsRefresh: false },
     },
     {
@@ -161,7 +161,18 @@ const payload = {
   ],
 };
 
-async function renderPanel(data) {
+const quota = {
+  status: 'signed-in',
+  nickname: 'Alice',
+  tierName: '基础版',
+  remaining: 107.8,
+  total: 122.5,
+  usedPercentage: 12,
+  wallets: { dailyBalance: 10, monthlyBalance: 80, longtermBalance: 17.8 },
+  nextResetAt: '2026-12-24T08:00:00.000Z',
+};
+
+async function renderPanel(data, runtimeState = quota) {
   hookStore.clear();
   pendingUpdate = false;
   const prevFetch = globalThis.fetch;
@@ -171,12 +182,12 @@ async function renderPanel(data) {
     let guard = 0;
     do {
       pendingUpdate = false;
-      tree = withPath('root', () => AccountPoolPanel({ t }));
+      tree = withPath('root', () => AccountPoolPanel({ t, runtimeState }));
       await new Promise((r) => setTimeout(r, 5));
       guard += 1;
     } while (pendingUpdate && guard < 12);
     pendingUpdate = false;
-    tree = withPath('root', () => AccountPoolPanel({ t }));
+    tree = withPath('root', () => AccountPoolPanel({ t, runtimeState }));
     return { tree, text: renderText(tree).join(' | ') };
   } finally {
     globalThis.fetch = prevFetch;
@@ -189,15 +200,21 @@ const check = (name, cond, extra = '') => {
   results.push([name, !!cond]);
   if (!cond) console.log('  ✗ ' + name + (extra ? ' — ' + extra : ''));
 };
-check('渲染多账号标题', text.includes('多账号与自动选号'));
+check('渲染当前账号额度', text.includes('当前账号额度') && text.includes('Alice · 基础版') && text.includes('107.8'));
+check('账号与额度合并在同一 tab', text.includes('账号与自动选号') && !text.includes('多身份'));
 check('显示自动选号模式', text.includes('自动选号') && text.includes('优先使用有 72 小时内到期积分的账号'));
 check('显示后台保活状态', text.includes('后台保活已开启'));
 check('显示账号名与当前使用标签', text.includes('Alice') && text.includes('当前使用'));
-check('显示余额明细', text.includes('总积分 120') && text.includes('每月 100') && text.includes('长期 20'));
+check('显示余额明细', text.includes('总积分 120') && text.includes('每日 10') && text.includes('每月 90') && text.includes('长期 20'));
 check('显示令牌到期与自动续期信息', text.includes('登录令牌到期：') && text.includes('支持自动续期') && text.includes('上次续期：'));
 check('被拒账号显示需重新登录与错误', text.includes('Bob') && text.includes('需重新登录') && text.includes('上次续期失败'));
 check('无 refresh token 时提示无法自动续期', text.includes('缺少 refresh token，无法自动续期'));
 check('存在使用/移除操作按钮', text.includes('使用此账号') && text.includes('移除'));
+check('额度明细来自运行时当前账号', text.includes('剩余 88%') && text.includes('每月 80') && text.includes('长期 17.8') && text.includes('下次重置：'));
+const empty = await renderPanel({ ...payload, accounts: [] }, { status: 'signed-out' });
+check('空账号池显示添加指引', empty.text.includes('暂无可用账号') && empty.text.includes('还没有账号'));
+const unavailable = await renderPanel(payload, { status: 'unavailable', error: { message: 'timeout' } });
+check('额度拉取失败不显示伪造余额', unavailable.text.includes('暂时无法读取当前账号额度') && unavailable.text.includes('timeout'));
 
 let pass = true;
 for (const [name, ok] of results) {
