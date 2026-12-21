@@ -32,9 +32,13 @@ function TaskCenterPanel({ t }) {
   const [state, setState] = React.useState({ phase: "loading", data: null, error: null });
   const [busy, setBusy] = React.useState("");
   const [note, setNote] = React.useState(null);
-  const [filter, setFilter] = React.useState("all");
-  const [autoSend, setAutoSend] = React.useState(true);
-  const [claimedIds, setClaimedIds] = React.useState({});
+  // 每日完成进度（当前官方上限 3 个/天）：{ today, dailyLimit } 或 null（未知）
+  const [progress, setProgress] = React.useState(null);
+  // 按账号聚合的进展卡片数据（账号名/今日完成/积分/待完成/明细）
+  const [accountProgress, setAccountProgress] = React.useState({ phase: "idle", rows: [], dailyLimit: 3, error: "" });
+  const [expanded, setExpanded] = React.useState({});
+  // 每日 9 点自动完成状态
+  const [autoStatus, setAutoStatus] = React.useState(null);
   // 任务进度按账号独立：这里只做「看哪个账号」，不改自动选号结果。
   const [accounts, setAccounts] = React.useState([]);
   const [accountsLoaded, setAccountsLoaded] = React.useState(false);
@@ -83,10 +87,59 @@ function TaskCenterPanel({ t }) {
     void loadAccounts();
   }, [loadAccounts]);
 
+  // 读取今日完成进度（每日上限 3 个）。失败时静默（不影响主列表）。
+  const loadProgress = React.useCallback(async (targetAccountId) => {
+    const selected = targetAccountId === undefined ? accountRef.current : targetAccountId;
+    try {
+      const query = selected ? "?accountId=" + encodeURIComponent(selected) : "";
+      const res = await fetch(BASE + "/progress" + query, { credentials: "same-origin" });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || data.ok !== true) return;
+      if ((accountRef.current || "") !== (selected || "")) return;
+      setProgress({ today: data.today, dailyLimit: data.dailyLimit || 3 });
+    } catch {
+      /* 忽略：进度提示是可选的 */
+    }
+  }, []);
+
+  // 按账号聚合进展（含明细）。这是任务中心的主数据源。
+  const loadAccountProgress = React.useCallback(async () => {
+    setAccountProgress((prev) => ({ ...prev, phase: prev.rows && prev.rows.length ? prev.phase : "loading" }));
+    try {
+      const res = await fetch(BASE + "/accounts-progress?site=cn", { credentials: "same-origin" });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || data.ok !== true) {
+        throw new Error((data && (data.message || data.error)) || "request failed");
+      }
+      setAccountProgress({
+        phase: "ready",
+        rows: Array.isArray(data.accounts) ? data.accounts : [],
+        dailyLimit: data.dailyLimit || 3,
+        error: "",
+      });
+    } catch (e) {
+      setAccountProgress({ phase: "error", rows: [], dailyLimit: 3, error: String(e && e.message ? e.message : e) });
+    }
+  }, []);
+
+  // 每日 9 点自动完成状态。
+  const loadAutoStatus = React.useCallback(async () => {
+    try {
+      const res = await fetch(BASE + "/auto-status", { credentials: "same-origin" });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data && data.ok === true) setAutoStatus(data);
+    } catch {
+      /* 忽略 */
+    }
+  }, []);
+
   React.useEffect(() => {
     // 首次进入读一次；之后账号切换由 switchAccount 显式触发，避免重复请求。
     void load(accountRef.current);
-  }, [load]);
+    void loadProgress(accountRef.current);
+    void loadAccountProgress();
+    void loadAutoStatus();
+  }, [load, loadProgress, loadAccountProgress, loadAutoStatus]);
 
   const switchAccount = (nextId) => {
     const next = nextId || "";
@@ -94,10 +147,32 @@ function TaskCenterPanel({ t }) {
     setAccountId(next);
     accountRef.current = next;
     setNote(null);
-    setClaimedIds({});
+    setProgress(null);
     void load(next);
+    void loadProgress(next);
     // 账号列表可能已变化（新增/移除账号），切换时顺手重读一次保持下拉最新。
     void loadAccounts();
+  };
+
+  // 手动触发「立即完成一轮」（全账号），用于验证 / 补跑。
+  const handleAutoRunNow = async () => {
+    try {
+      setBusy("auto-run");
+      setNote(null);
+      const res = await fetch(BASE + "/auto-run", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify({ site: "cn" }) });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || data.ok !== true) {
+        throw new Error((data && (data.message || data.error)) || "request failed");
+      }
+      setNote({ kind: "success", text: t("tcAutoRan").replace("{n}", String(data.totalCompleted || 0)) });
+      await loadAccountProgress();
+      await load(accountRef.current);
+      void loadAutoStatus();
+    } catch (e) {
+      setNote({ kind: "error", text: String(e && e.message ? e.message : e) });
+    } finally {
+      setBusy("");
+    }
   };
 
   // 所选账号被移除后回到自动选号，避免一直请求一个不存在的账号。
@@ -130,109 +205,22 @@ function TaskCenterPanel({ t }) {
     }
   };
 
-  const handleStart = async (task) => {
-    try {
-      const result = await post("/pending", { taskId: task.id }, "start:" + task.id);
-      if (result.soldOut === true) {
-        setNote({ kind: "warn", text: t("tcSoldOut") });
-        return;
-      }
-      const urls = task.launch || {};
-      if (urls.web) window.open(urls.web, "_blank", "noopener,noreferrer");
-      setNote({ kind: "success", text: t("tcOpened") });
-      await load(accountRef.current);
-    } catch (e) {
-      setNote({ kind: "error", text: String(e && e.message ? e.message : e) });
-    }
+  // 打开客户端内置「任务中心」页（抽奖在这里进行）。走官方深链唤起客户端。
+  const openClientTaskCenter = () => {
+    // 官方深链：qwenwork-task-center-internal://client/action/open_task_center
+    window.location.href = "qwenwork-task-center-internal://client/action/open_task_center";
+    // 浏览器可能拦下自定义协议：给出提示，引导用户到客户端里操作。
+    setNote({ kind: "info", text: t("tcPromoClientHint") });
   };
 
-  const handleLaunchInClient = async (task) => {
-    try {
-      const data = await post("/launch", { taskId: task.id, autoSend }, "launch:" + task.id);
-      if (data && data.launched === true) {
-        setNote({ kind: "success", text: autoSend ? t("tcLaunchedAuto") : t("tcLaunched") });
-      } else if (data && data.reason === "client-not-installed") {
-        // 未检测到千问办公客户端：跳转到下载页
-        const downloadUrl = data.downloadUrl || "https://qwenwork.cn/download?utm_source=rentuibang&utm_content=banner4560";
-        window.open(downloadUrl, "_blank", "noopener,noreferrer");
-        setNote({ kind: "warn", text: t("tcNoClient") });
-      } else {
-        // 未唤起成功：退化为打开网页任务页
-        const urls = task.launch || {};
-        if (platformOf(task).web && urls.web) window.open(urls.web, "_blank", "noopener,noreferrer");
-        setNote({ kind: "warn", text: t("tcLaunchFallback") });
-      }
-    } catch (e) {
-      setNote({ kind: "error", text: String(e && e.message ? e.message : e) });
-    }
-  };
-
-  const handleClaim = async (task) => {
-    try {
-      await post("/claim", { taskId: task.id }, "claim:" + task.id);
-      setClaimedIds((prev) => ({ ...prev, [task.id]: true }));
-      setNote({ kind: "success", text: t("tcClaimed") });
-      await load(accountRef.current);
-    } catch (e) {
-      setNote({ kind: "error", text: String(e && e.message ? e.message : e) });
-    }
-  };
-
-  const handleClaimAll = async () => {
-    try {
-      const data = await post("/claim-all", {}, "claim-all");
-      const next = {};
-      for (const r of Array.isArray(data.results) ? data.results : []) {
-        if (r && r.ok === true && typeof r.taskId === "string") next[r.taskId] = true;
-      }
-      setClaimedIds((prev) => ({ ...prev, ...next }));
-      setNote({ kind: "success", text: t("tcClaimedAll").replace("{n}", String(data.claimed || 0)) });
-      await load(accountRef.current);
-    } catch (e) {
-      setNote({ kind: "error", text: String(e && e.message ? e.message : e) });
-    }
-  };
-
-  const handleDraw = (task) => {
-    const url = task.lotteryUrl;
-    if (!url) return;
-    window.open(url, "_blank", "noopener,noreferrer");
-    setNote({ kind: "success", text: t("tcDrawOpened") });
-  };
-
-  const handleShare = (task) => {
-    const url = task.shareUrl || (task.launch && task.launch.web);
-    if (!url) return;
-    window.open(url, "_blank", "noopener,noreferrer");
-  };
-
-  // 对齐官方 H5：allowed_platforms 为空/缺省=全平台可用；否则只允许列出的平台。
-  const platformOf = (task) => {
-    const list = Array.isArray(task.platform) ? task.platform : [];
-    if (list.length === 0) return { web: true, desktop: true };
-    return { web: list.includes("web"), desktop: list.includes("desktop") };
-  };
-
-  const isClaimed = (task) => task.claimed === true || task.action === "claimed" || claimedIds[task.id] === true;
-
-  const actionOf = (task) => {
-    if (isClaimed(task)) return "claimed";
-    if (typeof task.action === "string" && task.action !== "") return task.action;
-    // 兼容旧宿主返回（无 action 字段）：已完成任务不再默认呈现可领取。
-    if (task.state === "completed") return "completed";
-    if (task.state === "available") return "start";
-    if (task.state === "sold_out") return "soldOut";
-    return "unavailable";
-  };
-
-  // 置顶广告位：千问办公 × 古茗「抽咖啡」活动提示（纯展示，不带按钮/跳转）。
+  // 置顶广告位：千问办公 × 古茗「抽咖啡」活动提示 +「去客户端抽奖」。
   const promoBanner = () =>
     h(
       "div",
       {
         style: {
           display: "grid",
-          gap: "4px",
+          gap: "6px",
           padding: "12px 16px",
           borderRadius: "12px",
           border: "1px solid var(--dsw-alias-border-l1)",
@@ -241,9 +229,18 @@ function TaskCenterPanel({ t }) {
       },
       h(
         "div",
-        { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" } },
-        h("span", { style: { fontSize: "13px", fontWeight: 700, color: "var(--dsw-alias-label-primary)" } }, t("tcPromoTitle")),
-        h(Tag, { tone: "warn" }, t("tcPromoTime")),
+        { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px", justifyContent: "space-between" } },
+        h(
+          "div",
+          { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" } },
+          h("span", { style: { fontSize: "13px", fontWeight: 700, color: "var(--dsw-alias-label-primary)" } }, t("tcPromoTitle")),
+          h(Tag, { tone: "warn" }, t("tcPromoTime")),
+        ),
+        h(
+          Button,
+          { size: "sm", variant: "primary", onClick: openClientTaskCenter },
+          t("tcPromoDrawClient"),
+        ),
       ),
       h(
         "span",
@@ -252,69 +249,11 @@ function TaskCenterPanel({ t }) {
       ),
     );
 
-  const accountLabel = (account) => {
-    const base = account.name || account.username || account.email || account.id;
-    const marks = [];
-    if (account.reauthRequired === true || account.excludedBy === "credential-rejected") {
-      marks.push(t("tcAccountRelogin"));
-    } else if (account.selected === true) {
-      marks.push(t("tcAccountCurrent"));
-    }
-    return marks.length > 0 ? base + "（" + marks.join(" · ") + "）" : base;
-  };
-
-  // 账号下拉：多账号时才出现；切换只改变「看哪个账号」，不改自动选号结果。
-  const accountSelector = () => {
-    if (accountError) {
-      return h(Notice, { kind: "warn" }, t("tcAccountLoadFailed") + "：" + accountError);
-    }
-    // 已固定到某个账号时始终保留下拉（即使账号只剩一个或被清空），否则出错后无路可退。
-    if (accounts.length < 2 && accountId === "") return null;
-    return h(
-      "div",
-      { style: { display: "grid", gap: "6px" } },
-      h(
-        "label",
-        {
-          style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px", fontSize: "12px", color: "var(--dsw-alias-label-secondary)" },
-        },
-        h("span", null, t("tcAccount")),
-        h(
-          "select",
-          {
-            className: "dp2-select",
-            value: accountId,
-            disabled: busy !== "",
-            "aria-label": t("tcAccount"),
-            style: { flex: "1 1 220px", minWidth: 0 },
-            onChange: (e) => switchAccount(e.target.value),
-          },
-          h("option", { key: "__auto__", value: "" }, t("tcAccountAuto")),
-          accounts.map((account) => h("option", { key: account.id, value: account.id }, accountLabel(account))),
-        ),
-      ),
-      h("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } }, t("tcAccountHint")),
-    );
-  };
-
-  // 当前展示的进度属于哪个账号：自动选号时也要说清楚，避免看错账号。
-  const currentAccount = () => {
-    const account = state.data && state.data.account;
-    const name = account && (account.name || account.id);
-    if (!name) return null;
-    return h(
-      "span",
-      { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } },
-      t("tcAccountShowing").replace("{name}", String(name)),
-    );
-  };
-
   if (state.phase === "loading") {
     return h(
       "div",
       { style: { display: "grid", gap: "12px", padding: "4px 0" } },
       promoBanner(),
-      accountSelector(),
       h("p", { style: { margin: 0, fontSize: "13px", color: "var(--dsw-alias-label-secondary)" } }, t("tcLoading")),
       h("div", { style: { height: "64px", borderRadius: "8px", background: "var(--dsw-alias-bg-layer-2)", opacity: 0.6 } }),
       h("div", { style: { height: "64px", borderRadius: "8px", background: "var(--dsw-alias-bg-layer-2)", opacity: 0.4 } }),
@@ -326,7 +265,6 @@ function TaskCenterPanel({ t }) {
       "div",
       { style: { display: "grid", gap: "12px", padding: "4px 0" } },
       promoBanner(),
-      accountSelector(),
       h(Notice, { kind: "error" }, t("tcLoadFailed") + "：" + (state.error || "")),
       h(
         "div",
@@ -342,182 +280,137 @@ function TaskCenterPanel({ t }) {
   const summary = data.summary || {};
   const total = summary.total || tasks.length;
 
-  const filtered = tasks.filter((task) => {
-    const action = actionOf(task);
-    if (filter === "available") return action === "start" || action === "share" || action === "claim";
-    if (filter === "completed") return action === "completed" || action === "goDraw" || action === "claimed";
-    return true;
-  });
+  // 单个账号的进展卡片：账号名 + 今日已完成 / 获得积分 / 待完成 + 进度条；可展开看明细。
+  const accountProgressCard = (row) => {
+    const key = row.accountId || "__auto__";
+    const isOpen = expanded[key] === true;
+    const limit = row.dailyLimit || accountProgress.dailyLimit || 3;
+    const today = row.today || 0;
+    const pending = row.pending || 0;
+    const doneInTotal = (row.completed || 0) + pending > 0 ? row.completed || 0 : 0;
+    const totalKnown = (row.completed || 0) + pending;
+    const pct = totalKnown > 0 ? Math.round(((row.completed || 0) / totalKnown) * 100) : 0;
+    const atLimit = today >= limit;
+    const todayTasks = Array.isArray(row.todayTasks) ? row.todayTasks : [];
 
-  const todoCount = tasks.filter((task) => {
-    const action = actionOf(task);
-    return action === "start" || action === "share" || action === "claim";
-  }).length;
-  const claimableCount = tasks.filter((task) => actionOf(task) === "claim").length;
-  const doneCount = tasks.filter((task) => {
-    const action = actionOf(task);
-    return action === "completed" || action === "goDraw" || action === "claimed";
-  }).length;
-  const hasClientLaunch = tasks.some((task) => {
-    const action = actionOf(task);
-    const plat = platformOf(task);
-    return action === "start" && !plat.web && plat.desktop;
-  });
-  const done = doneCount;
-  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+    const stat = (label, value, tone) =>
+      h(
+        "div",
+        { style: { display: "grid", gap: "1px", minWidth: "64px" } },
+        h("span", { style: { fontSize: "11px", color: "var(--dsw-alias-label-secondary)" } }, label),
+        h("span", { style: { fontSize: "16px", fontWeight: 700, color: tone || "var(--dsw-alias-label-primary)", fontVariantNumeric: "tabular-nums" } }, String(value)),
+      );
 
-  const rewardChips = (task) =>
-    (task.benefits || []).map((b, i) => {
-      const text =
-        b.type === "POINTS"
-          ? String(b.quantity) + " " + t("tcPoints")
-          : b.type === "LOTTERY_CHANCE"
-            ? t("tcLottery") + "×" + String(b.quantity)
-            : b.name || b.type;
-      return h(Tag, { key: "b" + i, tone: b.type === "POINTS" ? "success" : "info" }, text);
+    return h(
+      "div",
+      {
+        key,
+        style: {
+          display: "grid",
+          gap: "8px",
+          padding: "12px 14px",
+          borderRadius: "10px",
+          border: "1px solid var(--dsw-alias-border-l1)",
+          background: "var(--dsw-alias-bg-layer-1)",
+        },
+      },
+      // 头部：账号名 + 展开/收起
+      h(
+        "div",
+        { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px", justifyContent: "space-between" } },
+        h(
+          "div",
+          { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px", minWidth: 0 } },
+          h("span", { style: { fontSize: "14px", fontWeight: 700, color: "var(--dsw-alias-label-primary)", overflow: "hidden", textOverflow: "ellipsis" } }, row.name || key),
+          atLimit
+            ? h(Tag, { tone: "warn" }, t("tcDailyHint"))
+            : null,
+          row.error ? h(Tag, { tone: "warn" }, t("tcAccountErrorShort")) : null,
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            "aria-expanded": isOpen ? "true" : "false",
+            onClick: () => setExpanded((prev) => ({ ...prev, [key]: !prev[key] })),
+            style: {
+              background: "none", border: "none", padding: "2px 4px", cursor: "pointer",
+              fontSize: "12px", color: "var(--dsw-alias-brand-primary)",
+            },
+          },
+          isOpen ? t("tcCollapse") : t("tcExpand") + " (" + String(todayTasks.length) + ")",
+        ),
+      ),
+      // 指标行
+      h(
+        "div",
+        { style: { display: "flex", flexWrap: "wrap", gap: "18px", alignItems: "flex-end" } },
+        stat(t("tcTodayDone"), today, atLimit ? "var(--dsw-alias-label-warning,#b2813e)" : undefined),
+        stat(t("tcPointsGained"), row.todayPoints || 0),
+        stat(t("tcPendingCount"), pending),
+        h(
+          "div",
+          { style: { display: "grid", gap: "3px", flex: "1 1 160px", minWidth: "160px" } },
+          h("span", { style: { fontSize: "11px", color: "var(--dsw-alias-label-secondary)" } },
+            t("tcOverall").replace("{done}", String(row.completed || 0)).replace("{total}", String(totalKnown))),
+          h(
+            "div",
+            { role: "progressbar", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": pct,
+              style: { height: "6px", borderRadius: "999px", background: "var(--dsw-alias-bg-layer-2)", overflow: "hidden" } },
+            h("div", { style: { width: pct + "%", height: "100%", background: "var(--dsw-alias-brand-primary)", transition: "width 200ms ease" } }),
+          ),
+        ),
+      ),
+      // 明细（可展开）
+      isOpen
+        ? h(
+            "div",
+            { style: { display: "grid", gap: "6px", borderTop: "0.5px solid var(--dsw-alias-border-l1)", paddingTop: "8px" } },
+            todayTasks.length === 0
+              ? h("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } }, t("tcNoTodayDone"))
+              : h(
+                  "div",
+                  { style: { display: "grid", gap: "4px" } },
+                  todayTasks.map((task, i) =>
+                    h(
+                      "div",
+                      { key: "d" + i, style: { display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center", justifyContent: "space-between", fontSize: "12px" } },
+                      h("span", { style: { color: "var(--dsw-alias-label-primary)", minWidth: 0 } }, task.name),
+                      h(
+                        "span",
+                        { style: { display: "flex", gap: "6px", alignItems: "center", flex: "none" } },
+                        task.points > 0 ? h(Tag, { tone: "success" }, "+" + String(task.points) + " " + t("tcPoints")) : null,
+                        task.lotteryChances > 0 ? h(Tag, { tone: "info" }, t("tcLottery") + "×" + String(task.lotteryChances)) : null,
+                        task.coupons > 0 ? h(Tag, { tone: "info" }, t("tcCoupon") + "×" + String(task.coupons)) : null,
+                      ),
+                    ),
+                  ),
+                ),
+          )
+        : null,
+    );
+  };
+
+  // 账号进展区：顶部「每日 9 点自动完成」状态条 + 各账号卡片。
+  // 载入中显示与真实卡片同构的骨架屏，避免账号区块先空白再跳变。
+  const skeletonLine = (w, h2) =>
+    h("div", {
+      style: {
+        width: w,
+        height: h2 || "10px",
+        borderRadius: "6px",
+        background: "var(--dsw-alias-bg-layer-2)",
+      },
     });
 
-  const statusTag = (task) => {
-    const action = actionOf(task);
-    if (action === "completed" || action === "goDraw" || action === "claimed") {
-      return h(Tag, { tone: "success" }, t("tcCompleted"));
-    }
-    if (action === "claim") return h(Tag, { tone: "info" }, t("tcClaimable"));
-    if (action === "start" || action === "share") return h(Tag, { tone: "info" }, t("tcTodo"));
-    if (action === "started") return h(Tag, { tone: "info" }, t("tcStarted"));
-    if (action === "soldOut") return h(Tag, { tone: "warn" }, t("tcSoldOut"));
-    return h(Tag, { tone: "default" }, t("tcUnavailable"));
-  };
-
-  const platformTag = (task) => {
-    const plat = platformOf(task);
-    if (!plat.web && plat.desktop) return h(Tag, { tone: "default" }, t("tcDesktopOnly"));
-    if (plat.web && !plat.desktop) return h(Tag, { tone: "default" }, t("tcWebOnly"));
-    return null;
-  };
-
-  const actionButton = (task) => {
-    const action = actionOf(task);
-    const plat = platformOf(task);
-
-    if (action === "goDraw") {
-      return h(
-        Button,
-        {
-          size: "sm",
-          variant: "primary",
-          disabled: busy !== "" || !task.lotteryUrl,
-          onClick: () => handleDraw(task),
-        },
-        t("tcGoDraw"),
-      );
-    }
-
-    if (action === "claim") {
-      return h(
-        Button,
-        {
-          size: "sm",
-          variant: "primary",
-          loading: busy === "claim:" + task.id,
-          disabled: busy !== "",
-          onClick: () => void handleClaim(task),
-        },
-        busy === "claim:" + task.id ? t("tcClaimBusy") : t("tcClaim"),
-      );
-    }
-
-    if (action === "claimed") {
-      return h(Button, { size: "sm", variant: "subtle", disabled: true }, t("tcClaimedTag"));
-    }
-
-    if (action === "share") {
-      return h(
-        Button,
-        {
-          size: "sm",
-          variant: "primary",
-          disabled: busy !== "",
-          onClick: () => handleShare(task),
-        },
-        t("tcShare"),
-      );
-    }
-
-    if (action === "start") {
-      const buttons = [];
-      if (plat.web) {
-        buttons.push(
-          h(
-            Button,
-            {
-              size: "sm",
-              variant: "primary",
-              loading: busy === "start:" + task.id,
-              disabled: busy !== "",
-              onClick: () => void handleStart(task),
-            },
-            busy === "start:" + task.id ? t("tcGoBusy") : t("tcWebStart"),
-          ),
-        );
-      } else if (plat.desktop) {
-        // 浏览器可直接发起的任务只给「在浏览器发起」，不再并列客户端入口；
-        // 仅客户端（allowed_platforms 不含 web）的任务才显示「在客户端发起」。
-        buttons.push(
-          h(
-            Button,
-            {
-              size: "sm",
-              variant: "primary",
-              loading: busy === "launch:" + task.id,
-              disabled: busy !== "",
-              onClick: () => void handleLaunchInClient(task),
-            },
-            busy === "launch:" + task.id ? t("tcLaunching") : t("tcLaunch"),
-          ),
-        );
-      }
-      if (buttons.length === 0) return null;
-      return h(
-        "div",
-        { style: { display: "flex", gap: "6px", flexWrap: "wrap", justifyContent: "flex-end" } },
-        buttons,
-      );
-    }
-
-    if (action === "external") {
-      return h(Button, { size: "sm", variant: "subtle", disabled: true }, t("tcExternal"));
-    }
-
-    if (action === "started") {
-      return h(Button, { size: "sm", variant: "subtle", disabled: true }, t("tcStarted"));
-    }
-
-    return null;
-  };
-
-  const filterButton = (id, label) =>
-    h(
-      Button,
-      {
-        key: id,
-        size: "sm",
-        variant: filter === id ? "primary" : "ghost",
-        onClick: () => setFilter(id),
-      },
-      label,
-    );
-
-  const taskRow = (task) =>
+  const accountCardSkeleton = (i) =>
     h(
       "div",
       {
-        key: task.id,
+        key: "sk" + i,
         style: {
           display: "grid",
-          gridTemplateColumns: "1fr auto",
-          gap: "12px",
-          alignItems: "center",
+          gap: "10px",
           padding: "12px 14px",
           borderRadius: "10px",
           border: "1px solid var(--dsw-alias-border-l1)",
@@ -526,21 +419,74 @@ function TaskCenterPanel({ t }) {
       },
       h(
         "div",
-        { style: { display: "grid", gap: "4px", minWidth: 0 } },
+        { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" } },
+        h("div", { style: { display: "flex", alignItems: "center", gap: "8px", minWidth: 0 } },
+          skeletonLine("96px", "14px"), skeletonLine("58px", "14px")),
+        skeletonLine("72px", "10px"),
+      ),
+      h(
+        "div",
+        { style: { display: "flex", flexWrap: "wrap", gap: "26px", alignItems: "flex-end" } },
+        ...[0, 1, 2].map((k) =>
+          h("div", { key: k, style: { display: "grid", gap: "6px", minWidth: "64px" } },
+            skeletonLine("44px", "9px"), skeletonLine("30px", "16px")),
+        ),
+        h("div", { style: { display: "grid", gap: "6px", flex: "1 1 160px", minWidth: "160px" } },
+          skeletonLine("90px", "9px"),
+          h("div", { style: { height: "6px", borderRadius: "999px", background: "var(--dsw-alias-bg-layer-2)", overflow: "hidden" } })),
+      ),
+    );
+
+  const accountProgressSkeleton = () =>
+    h(
+      "div",
+      { "aria-busy": "true", "aria-label": t("tcAccountProgressLoading"), style: { display: "grid", gap: "8px" } },
+      h(
+        "div",
+        { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px", justifyContent: "space-between" } },
+        h("div", { style: { display: "flex", alignItems: "center", gap: "8px" } },
+          skeletonLine("112px", "14px"), skeletonLine("96px", "12px")),
+        h("div", { style: { display: "flex", alignItems: "center", gap: "8px" } },
+          skeletonLine("64px", "26px"), skeletonLine("48px", "26px")),
+      ),
+      accountCardSkeleton(0),
+      accountCardSkeleton(1),
+    );
+
+  const accountProgressSection = () => {
+    if (accountProgress.phase === "loading" && accountProgress.rows.length === 0) {
+      return accountProgressSkeleton();
+    }
+    if (accountProgress.phase === "error") {
+      return h(Notice, { kind: "warn" }, t("tcAccountProgressFailed") + "：" + (accountProgress.error || ""));
+    }
+    const autoLast = autoStatus && autoStatus.lastResult
+      ? (autoStatus.lastResult.totalCompleted != null
+          ? t("tcAutoLast").replace("{n}", String(autoStatus.lastResult.totalCompleted))
+          : null)
+      : null;
+    return h(
+      "div",
+      { style: { display: "grid", gap: "8px" } },
+      h(
+        "div",
+        { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px", justifyContent: "space-between" } },
         h(
           "div",
           { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" } },
-          h("span", { style: { fontSize: "14px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, task.name),
-          statusTag(task),
-          platformTag(task),
+          h(Tag, { tone: "info" }, t("tcAutoBadge")),
+          autoLast ? h("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } }, autoLast) : null,
         ),
-        task.description
-          ? h("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } }, task.description)
-          : null,
-        h("div", { style: { display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "2px" } }, rewardChips(task)),
+        h(
+          "div",
+          { style: { display: "flex", gap: "8px", alignItems: "center" } },
+          h(Button, { size: "sm", variant: "subtle", loading: busy === "auto-run", disabled: busy !== "", onClick: () => void handleAutoRunNow() }, t("tcAutoRunNow")),
+          h(Button, { size: "sm", variant: "ghost", disabled: busy !== "", onClick: () => { void load(accountRef.current); void loadAccountProgress(); void loadAutoStatus(); } }, t("tcRefresh")),
+        ),
       ),
-      h("div", { style: { display: "flex", alignItems: "center", gap: "8px" } }, actionButton(task)),
+      accountProgress.rows.map((row) => accountProgressCard(row)),
     );
+  };
 
   return h(
     "div",
@@ -549,104 +495,10 @@ function TaskCenterPanel({ t }) {
     // 置顶活动广告位
     promoBanner(),
 
-    // 账号选择（多账号时）
-    accountSelector(),
-
-    // 顶部：活动信息 + 进度
-    h(
-      "div",
-      {
-        style: {
-          display: "grid",
-          gap: "10px",
-          padding: "14px 16px",
-          borderRadius: "12px",
-          border: "1px solid var(--dsw-alias-border-l1)",
-          background: "var(--dsw-alias-bg-layer-1)",
-        },
-      },
-      h(
-        "div",
-        { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", flexWrap: "wrap" } },
-      h(
-        "div",
-        { style: { display: "grid", gap: "2px" } },
-        h("span", { style: { fontSize: "15px", fontWeight: 700, color: "var(--dsw-alias-label-primary)" } }, campaign.name || t("tabTaskCenter")),
-        currentAccount(),
-        campaign.description
-            ? h("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } }, campaign.description)
-            : null,
-        ),
-        h(
-          "div",
-          { style: { display: "flex", gap: "8px", alignItems: "center" } },
-          claimableCount > 0
-            ? h(
-                Button,
-                { size: "sm", variant: "subtle", loading: busy === "claim-all", disabled: busy !== "", onClick: () => void handleClaimAll() },
-                t("tcClaimAll") + " (" + String(claimableCount) + ")",
-              )
-            : null,
-          h(Button, { size: "sm", variant: "ghost", disabled: busy !== "", onClick: () => void load() }, t("tcRefresh")),
-        ),
-      ),
-      h(
-        "div",
-        { style: { display: "grid", gap: "4px" } },
-        h(
-          "div",
-          { style: { display: "flex", justifyContent: "space-between", fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } },
-          h("span", null, t("tcProgress").replace("{done}", String(done)).replace("{total}", String(total))),
-          h("span", null, String(pct) + "%"),
-        ),
-        h(
-          "div",
-          { style: { height: "6px", borderRadius: "999px", background: "var(--dsw-alias-bg-layer-2)", overflow: "hidden" } },
-          h("div", { style: { width: pct + "%", height: "100%", background: "var(--dsw-alias-brand-primary)", transition: "width 200ms ease" } }),
-        ),
-      ),
-    ),
-
-    // 筛选
-    h(
-      "div",
-      { style: { display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" } },
-      h(
-        "div",
-        { style: { display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" } },
-        filterButton("all", t("tcFilterAll") + " " + String(tasks.length)),
-        filterButton("available", t("tcFilterTodo") + " " + String(todoCount)),
-        filterButton("completed", t("tcFilterDone") + " " + String(done)),
-      ),
-      hasClientLaunch
-        ? h(
-            "label",
-            {
-              style: {
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "6px",
-                fontSize: "12px",
-                color: "var(--dsw-alias-label-secondary)",
-                cursor: "pointer",
-              },
-            },
-            h("input", {
-              type: "checkbox",
-              checked: autoSend,
-              onChange: (e) => setAutoSend(e.target.checked),
-            }),
-            t("tcAutoSend"),
-          )
-        : null,
-    ),
+    // 按账号展示任务完成情况（账号名/今日完成/积分/待完成/进度条，可展开明细）
+    accountProgressSection(),
 
     note ? h(Notice, { kind: note.kind }, note.text) : null,
-
-    // 任务列表
-    filtered.length === 0
-      ? h("p", { style: { margin: 0, fontSize: "13px", color: "var(--dsw-alias-label-secondary)", padding: "8px 2px" } }, t("tcEmpty"))
-      : h("div", { style: { display: "grid", gap: "8px" } }, filtered.map(taskRow)),
 
     h("p", { style: { margin: 0, fontSize: "12px", color: "var(--dsw-alias-label-secondary)", lineHeight: 1.5 } }, t("tcNote")),
   );

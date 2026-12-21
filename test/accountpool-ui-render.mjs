@@ -200,7 +200,7 @@ const check = (name, cond, extra = '') => {
   results.push([name, !!cond]);
   if (!cond) console.log('  ✗ ' + name + (extra ? ' — ' + extra : ''));
 };
-check('渲染当前账号额度', text.includes('当前账号额度') && text.includes('Alice · 基础版') && text.includes('107.8'));
+check('渲染账号池总额度', text.includes('账号池总额度') && text.includes('120'));
 check('账号与额度合并在同一 tab', text.includes('账号与自动选号') && !text.includes('多身份'));
 check('显示自动选号模式', text.includes('自动选号') && text.includes('优先使用有 72 小时内到期积分的账号'));
 check('显示后台保活状态', text.includes('后台保活已开启'));
@@ -210,11 +210,12 @@ check('显示令牌到期与自动续期信息', text.includes('登录令牌到�
 check('被拒账号显示需重新登录与错误', text.includes('Bob') && text.includes('需重新登录') && text.includes('上次续期失败'));
 check('无 refresh token 时提示无法自动续期', text.includes('缺少 refresh token，无法自动续期'));
 check('存在使用/移除操作按钮', text.includes('使用此账号') && text.includes('移除'));
-check('额度明细来自运行时当前账号', text.includes('剩余 88%') && text.includes('每月 80') && text.includes('长期 17.8') && text.includes('下次重置：'));
+check('额度汇总来自账号池余额', text.includes('每日 10') && text.includes('每月 90') && text.includes('长期 20'));
 const empty = await renderPanel({ ...payload, accounts: [] }, { status: 'signed-out' });
-check('空账号池显示添加指引', empty.text.includes('暂无可用账号') && empty.text.includes('还没有账号'));
-const unavailable = await renderPanel(payload, { status: 'unavailable', error: { message: 'timeout' } });
-check('额度拉取失败不显示伪造余额', unavailable.text.includes('暂时无法读取当前账号额度') && unavailable.text.includes('timeout'));
+check('空账号池显示添加指引', empty.text.includes('账号池为空') && empty.text.includes('还没有账号'));
+const allUnhealthy = { ...payload, accounts: payload.accounts.map((a) => ({ ...a, balance: { ok: false, error: 'timeout' } })) };
+const unavailable = await renderPanel(allUnhealthy, { status: 'unavailable', error: { message: 'timeout' } });
+check('额度拉取失败不显示伪造余额', unavailable.text.includes('暂无法读取账号余额') && !unavailable.text.includes('120'));
 
 let pass = true;
 for (const [name, ok] of results) {

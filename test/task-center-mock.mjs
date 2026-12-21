@@ -239,6 +239,182 @@ let emptyClaim = null;
 try { await empty.requestClaim('cn', 'rw_1', { accountId: 'acc-b' }); } catch (e) { emptyClaim = e; }
 check('空响应体：领取按完成处理', emptyClaim === null);
 
+// —— 3b) 一键完成（浏览器任务）：pending → 会话上报带 marketing_task_id → 回合 completed → 回查 COMPLETED ——
+const completeCalls = [];
+const completeFetch = async (url, init) => {
+  const u = String(url);
+  const body = init?.body ? JSON.parse(init.body) : undefined;
+  completeCalls.push({ url: u, method: init?.method ?? 'GET', body });
+  if (u.includes('/tasks?')) {
+    return new Response(JSON.stringify({
+      campaign: { alias: 'task-center', name: '任务中心', display_config: { banners: [] } },
+      tasks: [
+        { ...rawTask, task_id: 'rw_web', name: '浏览器任务' }, // 无平台限制 → 浏览器可完成
+        { ...rawTask, task_id: 'rw_pc', name: '仅客户端任务', extra: { allowed_platforms: ['desktop'] } },
+        { ...rawTask, task_id: 'rw_ext', name: '外部任务', task_type: 'EXTERNAL' },
+      ],
+      next_offset: null,
+    }), { status: 200 });
+  }
+  if (u.endsWith('/pending')) return new Response(JSON.stringify({ sold_out: false }), { status: 200 });
+  if (u.endsWith('/api/desktop-sessions/report')) return new Response(JSON.stringify({ result: 'created' }), { status: 200 });
+  if (u.endsWith('/api/desktop-sessions/turns/report')) return new Response(JSON.stringify({ result: 'created' }), { status: 200 });
+  if (/\/api\/marketing\/tasks\/rw_web$/.test(u)) {
+    return new Response(JSON.stringify({ task_id: 'rw_web', status: 'COMPLETED', latest_execution_status: 'COMPLETED', completion_message: '已获得 30 积分', completion_rewards: { points: 30 } }), { status: 200 });
+  }
+  return new Response('{}', { status: 200 });
+};
+const completeTc = tasksMod.createTaskCenter({
+  runtimes: new Map([['cn', { getValidCredential: async () => ({ token: 'test-token' }) }]]),
+  fetchImpl: completeFetch,
+});
+const done = await completeTc.completeBrowserTask('cn', 'rw_web', { pollOffsetsMs: [0] });
+check('一键完成：回查为 COMPLETED', done.completed === true && done.status === 'COMPLETED' && done.completionRewards.points === 30);
+const sessCall = completeCalls.find((c) => c.url.endsWith('/api/desktop-sessions/report'));
+check('会话上报带 marketing_task_id', sessCall && sessCall.method === 'POST' && sessCall.body.marketing_task_id === 'rw_web' && typeof sessCall.body.session_id === 'string');
+const turnCall = completeCalls.find((c) => c.url.endsWith('/api/desktop-sessions/turns/report'));
+check('回合上报 status=completed', turnCall && turnCall.body.status === 'completed' && typeof turnCall.body.turn_id === 'string');
+const pendIdx = completeCalls.findIndex((c) => c.url.endsWith('/pending'));
+const sessIdx = completeCalls.findIndex((c) => c.url.endsWith('/api/desktop-sessions/report'));
+check('先 pending 再会话上报', pendIdx >= 0 && sessIdx > pendIdx);
+
+// 仅客户端任务不能一键完成
+let pcErr = null;
+try { await completeTc.completeBrowserTask('cn', 'rw_pc'); } catch (e) { pcErr = e; }
+check('仅客户端任务被拒（CLIENT_ONLY）', pcErr && pcErr.code === 'CLIENT_ONLY' && pcErr.status === 409);
+// 外部任务不能一键完成
+let extErr = null;
+try { await completeTc.completeBrowserTask('cn', 'rw_ext'); } catch (e) { extErr = e; }
+check('外部任务被拒（NOT_BROWSER_TASK）', extErr && extErr.code === 'NOT_BROWSER_TASK');
+
+// completeAll 只完成浏览器任务，跳过仅客户端/外部任务
+const allDone = await completeTc.completeAll('cn');
+check('completeAll 只完成浏览器任务', allDone.completed === 1 && allDone.results.length === 1 && allDone.results[0].taskId === 'rw_web', JSON.stringify(allDone));
+
+// —— 3c) 命中每日上限：任务停在 STARTED → 识别为 limitReached，而不是静默失败 ——
+const limitCalls = [];
+const limitFetch = async (url, init) => {
+  const u = String(url);
+  limitCalls.push(u);
+  if (u.includes('/tasks?')) {
+    return new Response(JSON.stringify({
+      campaign: { alias: 'task-center', name: '任务中心', display_config: { banners: [] } },
+      tasks: [{ ...rawTask, task_id: 'rw_cap', name: '受限任务' }],
+      next_offset: null,
+    }), { status: 200 });
+  }
+  if (u.endsWith('/pending')) return new Response(JSON.stringify({ sold_out: false }), { status: 200 });
+  if (u.endsWith('/api/desktop-sessions/report')) return new Response(JSON.stringify({ result: 'created' }), { status: 200 });
+  if (u.endsWith('/api/desktop-sessions/turns/report')) return new Response(JSON.stringify({ result: 'created' }), { status: 200 });
+  if (/\/api\/marketing\/tasks\/rw_cap$/.test(u)) {
+    // 一直停在 STARTED（会话已绑定但未结算 = 命中上限）
+    return new Response(JSON.stringify({ task_id: 'rw_cap', status: 'STARTED', latest_execution_status: 'STARTED', session_id: 's-1' }), { status: 200 });
+  }
+  if (/\/api\/chat-sessions\//.test(u)) {
+    return new Response(JSON.stringify({ created_at: new Date().toISOString() }), { status: 200 });
+  }
+  return new Response('{}', { status: 200 });
+};
+const limitTc = tasksMod.createTaskCenter({
+  runtimes: new Map([['cn', { getValidCredential: async () => ({ token: 'test-token' }) }]]),
+  fetchImpl: limitFetch,
+});
+const capped = await limitTc.completeBrowserTask('cn', 'rw_cap', { pollOffsetsMs: [0] });
+check('命中上限：completed=false 且 limitReached=true', capped.completed === false && capped.limitReached === true, JSON.stringify(capped));
+check('命中上限：dailyLimit=3', capped.dailyLimit === 3);
+
+// completeAll 遇上限即停（只尝试一个候选就 break）
+const capAll = await limitTc.completeAll('cn');
+check('completeAll 遇上限即停', capAll.completed === 0 && capAll.limitReached === true && capAll.attempted === 1, JSON.stringify(capAll));
+
+// countTodayCompleted：按 chat-sessions.created_at 统计今天
+const countFetch = async (url) => {
+  const u = String(url);
+  if (u.includes('/tasks?')) {
+    return new Response(JSON.stringify({
+      campaign: { alias: 'task-center', name: '任务中心', display_config: { banners: [] } },
+      tasks: [
+        { ...rawTask, task_id: 'rw_done1', latest_execution_status: 'COMPLETED', status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } },
+        { ...rawTask, task_id: 'rw_done2', latest_execution_status: 'COMPLETED', status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } },
+        { ...rawTask, task_id: 'rw_todo', name: '未完成' },
+      ],
+      next_offset: null,
+    }), { status: 200 });
+  }
+  if (/\/api\/marketing\/tasks\/rw_done1$/.test(u)) return new Response(JSON.stringify({ task_id: 'rw_done1', status: 'COMPLETED', latest_execution_status: 'COMPLETED', session_id: 's-today' }), { status: 200 });
+  if (/\/api\/marketing\/tasks\/rw_done2$/.test(u)) return new Response(JSON.stringify({ task_id: 'rw_done2', status: 'COMPLETED', latest_execution_status: 'COMPLETED', session_id: 's-yesterday' }), { status: 200 });
+  if (u.endsWith('/api/chat-sessions/s-today')) return new Response(JSON.stringify({ created_at: new Date().toISOString() }), { status: 200 });
+  if (u.endsWith('/api/chat-sessions/s-yesterday')) return new Response(JSON.stringify({ created_at: new Date(Date.now() - 2 * 86400000).toISOString() }), { status: 200 });
+  return new Response('{}', { status: 200 });
+};
+const countTc = tasksMod.createTaskCenter({
+  runtimes: new Map([['cn', { getValidCredential: async () => ({ token: 'test-token' }) }]]),
+  fetchImpl: countFetch,
+});
+const count = await countTc.countTodayCompleted('cn');
+check('countTodayCompleted 只数今天完成', count.today === 1 && count.totalCompleted === 2, JSON.stringify(count));
+
+// 进度路由
+const progHandler = routesMod.createTaskCenterRoutesHandler({
+  rootCtx: {}, logger: { warn() {} },
+  taskCenter: { async countTodayCompleted() { return { today: 2, totalCompleted: 5, checked: 5 }; } },
+});
+const progRes = mockRes();
+const progHandled = await progHandler({ url: '/plugins/dsh-qwenwork/task-center/progress?site=cn', method: 'GET', on() {}, destroy() {} }, progRes, { principal: { kind: 'owner' } });
+check('progress 路由返回 today/dailyLimit', progHandled && progRes.statusCode === 200 && JSON.parse(progRes.body).today === 2 && JSON.parse(progRes.body).dailyLimit === 3, progRes.body);
+
+// 按账号聚合进展路由
+const apHandler = routesMod.createTaskCenterRoutesHandler({
+  rootCtx: {}, logger: { warn() {} },
+  taskCenter: { async allAccountsProgress(site) { return { dailyLimit: 3, accounts: [{ accountId: 'a', name: 'A', today: 3, todayPoints: 90, pending: 26, total: 33, completed: 7, todayTasks: [] }] }; } },
+});
+const apRes = mockRes();
+const apHandled = await apHandler({ url: '/plugins/dsh-qwenwork/task-center/accounts-progress?site=cn', method: 'GET', on() {}, destroy() {} }, apRes, { principal: { kind: 'owner' } });
+{
+  const j = JSON.parse(apRes.body);
+  check('accounts-progress 路由', apHandled && apRes.statusCode === 200 && j.ok === true && j.accounts[0].today === 3 && j.accounts[0].todayPoints === 90 && j.dailyLimit === 3, apRes.body);
+}
+
+// auto-status / auto-run 路由
+const autoRunner = {
+  isRunning: () => false,
+  getLastResult: () => ({ totalCompleted: 5 }),
+  async runNow() { return { totalCompleted: 4, sites: [{ siteId: 'cn', ok: true, totalCompleted: 4 }] }; },
+};
+const autoHandler = routesMod.createTaskCenterRoutesHandler({ rootCtx: {}, logger: { warn() {} }, taskCenter: {}, dailyRunner: autoRunner });
+{
+  const res = mockRes();
+  const handled = await autoHandler({ url: '/plugins/dsh-qwenwork/task-center/auto-status', method: 'GET', on() {}, destroy() {} }, res, { principal: { kind: 'owner' } });
+  const j = JSON.parse(res.body);
+  check('auto-status 路由', handled && res.statusCode === 200 && j.enabled === true && j.hour === 9 && j.lastResult.totalCompleted === 5, res.body);
+}
+{
+  const res = mockRes();
+  const handled = await autoHandler({ url: '/plugins/dsh-qwenwork/task-center/auto-run', method: 'POST', on() {}, destroy() {} }, res, { principal: { kind: 'owner' } });
+  const j = JSON.parse(res.body);
+  check('auto-run 路由', handled && res.statusCode === 200 && j.ok === true && j.totalCompleted === 4, res.body);
+}
+
+// allAccountsProgress：多账号聚合（真实数据形状）
+{
+  const multiFetch2 = async (url) => {
+    const u = String(url);
+    if (u.includes('/tasks?')) {
+      return new Response(JSON.stringify({ campaign: { alias: 'task-center', name: 'x', display_config: { banners: [] } }, tasks: [{ ...rawTask, task_id: 'rw_1', latest_execution_status: 'COMPLETED', status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }], next_offset: null }), { status: 200 });
+    }
+    if (/\/api\/marketing\/tasks\//.test(u)) return new Response(JSON.stringify({ task_id: 'rw_1', status: 'COMPLETED', latest_execution_status: 'COMPLETED', session_id: 's1', completion_message: '已获得 30 积分' }), { status: 200 });
+    if (/\/api\/chat-sessions\//.test(u)) return new Response(JSON.stringify({ created_at: new Date().toISOString() }), { status: 200 });
+    return new Response('{}', { status: 200 });
+  };
+  const pool = {
+    async listAccounts() { return { ok: true, accounts: [{ id: 'acc-1', name: '甲' }, { id: 'acc-2', name: '乙' }] }; },
+    async getCredentialForAccount(siteId, id) { return { ok: true, accountId: id, name: id, credential: { token: 't-' + id } }; },
+  };
+  const multi2 = tasksMod.createTaskCenter({ runtimes: new Map([['cn', { getValidCredential: async () => ({ token: 't' }) }]]), accountPool: pool, fetchImpl: multiFetch2 });
+  const prog2 = await multi2.allAccountsProgress('cn');
+  check('allAccountsProgress 逐账号聚合', prog2.accounts.length === 2 && prog2.accounts[0].today === 1 && prog2.accounts[0].todayPoints === 30 && prog2.accounts[0].name === '甲' && prog2.dailyLimit === 3, JSON.stringify(prog2));
+}
+
 // 路由：query / body 里的 accountId 透传到 taskCenter
 const seen = [];
 const routeHandler = routesMod.createTaskCenterRoutesHandler({
@@ -249,6 +425,8 @@ const routeHandler = routesMod.createTaskCenterRoutesHandler({
     async pendingTask(site, id, opts) { seen.push(['pending', site, id, opts?.accountId]); return { soldOut: false }; },
     async claimReward(site, id, opts) { seen.push(['claim', site, id, opts?.accountId]); return { status: 'COMPLETED' }; },
     async claimAll(site, opts) { seen.push(['claimAll', site, opts?.accountId]); return { claimed: 0, results: [] }; },
+    async completeBrowserTask(site, id, opts) { seen.push(['complete', site, id, opts?.accountId]); return { taskId: id, completed: true }; },
+    async completeAll(site, opts) { seen.push(['completeAll', site, opts?.accountId]); return { completed: 0, results: [] }; },
     async prepareLaunch(site, id, opts) { seen.push(['launch', site, id, opts?.accountId, opts?.autoSend]); return { task: { id, name: 'n' }, autoStartUri: 'x://y', taskCenterUri: 'z://w', launch: { web: 'https://x' } }; },
   },
   detectClient: () => true,
@@ -291,6 +469,12 @@ await postCall('/claim', { site: 'cn', taskId: 'rw_1', accountId: 'acc-b' });
 await postCall('/claim-all', { site: 'cn', accountId: 'acc-b' });
 await postCall('/launch', { site: 'cn', taskId: 'rw_1', accountId: 'acc-b', autoSend: false });
 check('POST 全部透传 accountId', seen.slice(-4).map((s) => s.join('|')).join(' ; ') === 'pending|cn|rw_1|acc-b ; claim|cn|rw_1|acc-b ; claimAll|cn|acc-b ; launch|cn|rw_1|acc-b|false', seen.slice(-4).map((s) => s.join('|')).join(' ; '));
+
+// 一键完成路由透传 accountId
+await postCall('/complete', { site: 'cn', taskId: 'rw_1', accountId: 'acc-b' });
+await postCall('/complete-all', { site: 'cn', accountId: 'acc-b' });
+check('complete 路由透传', seen.at(-2).join('|') === 'complete|cn|rw_1|acc-b', seen.at(-2).join('|'));
+check('complete-all 路由透传', seen.at(-1).join('|') === 'completeAll|cn|acc-b', seen.at(-1).join('|'));
 
 let pass = true;
 for (const [name, ok] of results) { console.log((ok ? '  ✓ ' : '  ✗ ') + name); if (!ok) pass = false; }

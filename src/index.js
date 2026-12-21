@@ -19,6 +19,9 @@ import {
   SiteRuntime,
 } from '../vendor/dsh-qwenwork-connect/dist/host/index.js';
 import { SITE_IDS } from '../vendor/dsh-qwenwork-connect/dist/core/index.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   Config,
   nextFingerprintRawConfig,
@@ -35,6 +38,7 @@ import {
 } from './fingerprint.js';
 import { createTaskCenter } from './tasks.js';
 import { createTaskCenterRoutesHandler } from './task-routes.js';
+import { createDailyAutoRunner } from './daily-auto.js';
 import { createAccountPool } from './account-pool.js';
 import { createAccountRoutesHandler } from './account-routes.js';
 import { createUriLauncher, detectQwenWorkClient } from './launcher.js';
@@ -56,6 +60,8 @@ export const ROUTE_PREFIX = '/plugins/dsh-qwenwork';
 export function apply(ctx, config) {
   const initialConfig = readPluginConfig(config);
   const readPlainConfig = () => unwrapVolatileConfig(config);
+  // 每日自动完成的调度器句柄（路由层用于「立即执行 / 查询状态」）。
+  let currentDailyRunner = null;
 
   // —— 桌面客户端特征层 ——
   const fingerprintLog = new FingerprintLog();
@@ -249,9 +255,50 @@ export function apply(ctx, config) {
       fetchImpl: fingerprintFetch,
       logger: ctx.logger,
     });
+
+    // —— 每天 9 点自动完成任务（启动时补跑） ——
+    const dailyStatePath = path.join(os.homedir(), '.dsh', 'qwenwork-daily-task.json');
+    const readDailyState = () => {
+      try {
+        return JSON.parse(fs.readFileSync(dailyStatePath, 'utf8'));
+      } catch {
+        return {};
+      }
+    };
+    const writeDailyState = (next) => {
+      try {
+        fs.mkdirSync(path.dirname(dailyStatePath), { recursive: true });
+        fs.writeFileSync(dailyStatePath, JSON.stringify(next, null, 2), 'utf8');
+      } catch (error) {
+        ctx.logger?.warn?.('dsh-qwenwork: 写入每日任务状态失败', error);
+      }
+    };
+    const dailyRunner = createDailyAutoRunner({
+      taskCenter,
+      sites: () => {
+        const enabled = runtimes.size > 0 ? [...runtimes.keys()] : [];
+        return enabled.length > 0 ? enabled : ['cn'];
+      },
+      logger: ctx.logger,
+      getLastRun: (key) => {
+        const state = readDailyState();
+        return state && typeof state[key] === 'string' ? state[key] : null;
+      },
+      setLastRun: (key, dateKey) => {
+        writeDailyState({ ...readDailyState(), [key]: dateKey });
+      },
+    });
+    // 账号池就绪后再启动调度器，避免启动瞬间读不到账号。
+    ctx.effect(() => {
+      dailyRunner.start();
+      return () => dailyRunner.stop();
+    }, 'dsh-qwenwork: daily auto complete');
+    currentDailyRunner = dailyRunner;
+
     const taskHandler = createTaskCenterRoutesHandler({
       rootCtx: ctx,
       taskCenter,
+      dailyRunner,
       openUri: createUriLauncher({ logger: ctx.logger }),
       detectClient: () => detectQwenWorkClient(),
       logger: ctx.logger,

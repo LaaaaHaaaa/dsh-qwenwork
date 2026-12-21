@@ -413,59 +413,42 @@ function AccountPoolPanel({ t, siteId = "cn", runtimeState = null, onRefreshRunt
   const sectionTitle = { margin: 0, fontSize: "14px", fontWeight: 600, lineHeight: 1.5, color: ui.primary };
   const sectionSubtitle = { margin: 0, ...secondary };
 
+  // 账号池总额度：把该站点所有账号的余额汇总展示（原来只看「当前账号」，会漏掉池里其它账号）。
   const renderQuota = () => {
-    const status = runtimeState;
-    const known = status && status.status === "signed-in";
-    // 与旧额度栏同一口径：剩余/真实总量优先，否则回退为 creditBaseline 基线；不估算上游未给的总量。
-    const rawRemaining = known && typeof status.remaining === "number" && Number.isFinite(status.remaining) ? status.remaining : undefined;
-    const rawTotal = known && typeof status.total === "number" && Number.isFinite(status.total) && status.total > 0 ? status.total : undefined;
-    const rawUsed = known && typeof status.usedPercentage === "number" && Number.isFinite(status.usedPercentage) ? status.usedPercentage : undefined;
-    const denominator = rawTotal ?? (known && typeof status.creditBaseline === "number" ? status.creditBaseline : undefined);
-    const totalPercent = rawRemaining !== undefined && denominator !== undefined && denominator > 0
-      ? Math.max(0, Math.min(100, Math.round(rawRemaining / denominator * 100)))
-      : rawRemaining === undefined && rawUsed !== undefined ? Math.max(0, Math.min(100, Math.round(100 - rawUsed))) : null;
-    const remaining = rawRemaining ?? null;
-  const displayCredits = remaining === null ? "—"
-      : remaining.toLocaleString(undefined, { maximumFractionDigits: 2 });
-    const wallets = known && status.wallets ? status.wallets : {};
-    const daily = Number.isFinite(wallets.dailyBalance) ? wallets.dailyBalance : 0;
-    const monthly = Number.isFinite(wallets.monthlyBalance) ? wallets.monthlyBalance : 0;
-    const longterm = Number.isFinite(wallets.longtermBalance) ? wallets.longtermBalance : 0;
-    const quotaName = status && (status.nickname || status.account) || "";
-    const atRiskAmount = Number.isFinite(status?.atRiskAmount) ? status.atRiskAmount
-      : accounts.find((account) => account.selected)?.balance?.atRiskAmount ?? 0;
+    const usable = accounts.filter((a) => a && a.balance && a.balance.ok === true);
+    let poolTotal = 0, poolDaily = 0, poolMonthly = 0, poolLongterm = 0, poolAtRisk = 0;
+    for (const a of usable) {
+      const b = a.balance;
+      poolTotal += Number(b.total) || 0;
+      poolDaily += Number(b.daily) || 0;
+      poolMonthly += Number(b.monthly) || 0;
+      poolLongterm += Number(b.longterm) || 0;
+      poolAtRisk += Number(b.atRiskAmount) || 0;
+    }
+    const accountCount = accounts.length;
+    const usableCount = usable.length;
+    const healthyPct = accountCount > 0 ? Math.round((usableCount / accountCount) * 100) : 0;
+
+    const walletSum = poolDaily + poolMonthly + poolLongterm;
+    const walletPercent = (value) => (walletSum > 0 && Number.isFinite(value) && value > 0 ? value / walletSum * 100 : 0);
+    const dotColors = { ok: ui.ok, brand: ui.accent, default: ui.idle };
+    const legend = (poolDaily > 0 || poolMonthly > 0 || poolLongterm > 0) ? [
+      ["daily", t("apDaily"), poolDaily, "ok"],
+      ["monthly", t("apMonthly"), poolMonthly, "brand"],
+      ["longterm", t("apLongterm"), poolLongterm, "default"],
+    ] : [];
 
     let quotaNotice = null;
     let quotaNoticeKind = "info";
-    if (known && totalPercent !== null) {
-      quotaNotice = null;
-    } else if (accounts.length === 0 && (!status || status.status === "signed-out")) {
-      quotaNotice = t("apQuotaEmpty");
-    } else if (status === null) {
-      quotaNotice = t("apQuotaWait");
-    } else if (!known) {
-      quotaNotice = t("apQuotaUnavailable") + (status.status === "signed-out" ? "（" + t("notSignedIn") + "）" : "")
-        + (status.error && status.error.message ? "：" + String(status.error.message) : "");
-      quotaNoticeKind = "warn";
-    } else if (totalPercent === null) {
-      quotaNotice = t("apQuotaUnavailable");
+    if (accountCount === 0) {
+      quotaNotice = t("apPoolEmpty");
+    } else if (usableCount === 0) {
+      quotaNotice = t("apPoolUnavailable");
       quotaNoticeKind = "warn";
     }
 
-    const legend = known && (daily > 0 || monthly > 0 || longterm > 0) ? [
-      ["daily", t("apDaily"), daily, "ok"],
-      ["monthly", t("apMonthly"), monthly, "brand"],
-      ["longterm", t("apLongterm"), longterm, "default"],
-    ] : [];
-    const walletSum = legend.reduce((sum, entry) => sum + Math.max(0, entry[2]), 0);
-    const walletPercent = (value) => (walletSum > 0 && Number.isFinite(value) && value > 0 ? value / walletSum * 100 : 0);
-    // 与旧额度页使用同一组已发布的圆点色：日额度成功色、月额度强调色、长期中性色。
-    const dotColors = { ok: ui.ok, brand: ui.accent, default: ui.idle };
+    const captionParts = [t("apPoolAccounts").replace("{n}", String(accountCount))];
 
-    const captionParts = [
-      quotaName,
-      status && status.tierName,
-    ].filter(Boolean);
     return h(
       "div",
       { style: { display: "grid", gap: "12px" } },
@@ -482,20 +465,18 @@ function AccountPoolPanel({ t, siteId = "cn", runtimeState = null, onRefreshRunt
             onClick: () => void refreshRuntimeQuota(),
           }, t("apQuotaRetry"))),
       ),
-      known && remaining !== null && totalPercent !== null
+      usableCount > 0
         ? h("div", { style: { display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" } },
-            h("span", { style: { fontSize: "24px", fontWeight: 600, color: ui.primary, fontVariantNumeric: "tabular-nums" } },
-              displayCredits, h("span", { style: { fontSize: "13px", fontWeight: 400, marginLeft: "6px", color: ui.muted } }, t("apCreditsUnit"))),
-            totalPercent !== null && Number.isFinite(totalPercent)
-              ? h("span", { style: { ...secondary, fontVariantNumeric: "tabular-nums" } }, t("apPercentRemaining").replace("{percent}", String(totalPercent)))
-              : null)
+            h("span", { style: { fontSize: "26px", fontWeight: 600, color: ui.primary, fontVariantNumeric: "tabular-nums" } },
+              money(poolTotal), h("span", { style: { fontSize: "13px", fontWeight: 400, marginLeft: "6px", color: ui.muted } }, t("apCreditsUnit"))),
+            h("span", { style: { ...secondary, fontVariantNumeric: "tabular-nums" } }, t("apPoolUsable").replace("{usable}", String(usableCount)).replace("{total}", String(accountCount))))
         : null,
-      known && totalPercent !== null && Number.isFinite(totalPercent)
-        ? h("div", { role: "progressbar", "aria-label": t("creditsHeading"), "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": totalPercent,
+      accountCount > 0
+        ? h("div", { role: "progressbar", "aria-label": t("apQuotaHeading"), "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": healthyPct,
             style: { width: "100%", height: "6px", borderRadius: "999px", overflow: "hidden", background: ui.track } },
-            h("span", { "aria-hidden": "true", style: { display: "block", width: `${Math.max(0, Math.min(100, totalPercent))}%`, height: "100%", borderRadius: "999px", background: quotaColor(quotaTone(totalPercent)) } }))
+            h("span", { "aria-hidden": "true", style: { display: "block", width: `${Math.max(0, Math.min(100, healthyPct))}%`, height: "100%", borderRadius: "999px", background: quotaColor(quotaTone(healthyPct)) } }))
         : null,
-      known && walletSum > 0
+      walletSum > 0
         ? h("div", { style: { display: "grid", gap: "8px" } },
             h("div", { role: "img", "aria-label": t("walletsHeading"), style: { display: "flex", height: "6px", overflow: "hidden", gap: "2px", background: "transparent" } },
               legend.map(([id, , value, tone]) => h("span", { key: id, style: { width: `${walletPercent(value)}%`, minWidth: value > 0 ? "4px" : "0", height: "100%", borderRadius: "999px", background: dotColors[tone] } }))),
@@ -504,11 +485,10 @@ function AccountPoolPanel({ t, siteId = "cn", runtimeState = null, onRefreshRunt
                 h("span", { "aria-hidden": "true", style: { width: "6px", height: "6px", borderRadius: "999px", background: dotColors[tone], opacity: value > 0 ? 1 : 0.36 } }),
                 label + " " + money(value)))))
         : null,
-      known && atRiskAmount > 0
-        ? h("p", { style: { margin: 0, ...secondary, color: ui.primary } }, t("apAtRiskHint").replace("{amount}", money(atRiskAmount)))
+      poolAtRisk > 0
+        ? h("p", { style: { margin: 0, ...secondary, color: ui.primary } }, t("apAtRiskHint").replace("{amount}", money(poolAtRisk)))
         : null,
       quotaNotice ? h(Notice, { kind: quotaNoticeKind }, quotaNotice) : null,
-      known && status.nextResetAt ? h("p", { style: sectionNote }, t("apQuotaReset").replace("{time}", fmtTime(status.nextResetAt))) : null,
     );
   };
 

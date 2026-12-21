@@ -15,6 +15,27 @@ const LIST_QUERY =
   'include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true';
 const REQUEST_TIMEOUT_MS = 15_000;
 
+/**
+ * 「一键完成」依赖的完成判定通道。官方桌面客户端在一轮对话结束后，会向
+ * `/api/desktop-sessions/report`（带 `marketing_task_id`）与
+ * `/api/desktop-sessions/turns/report`（回合终态）上报，服务端据此把任务置为
+ * COMPLETED 并结算 `completion_rewards`。经真实账号验证：主站 `{origin}` 即
+ * `https://qwenwork.cn` 上这两个接口直接可用，且 pending 登记后上报一条
+ * completed 回合即可把任务判为完成。浏览器可直接跑的任务就用这条通道「一键完成」。
+ */
+const DESKTOP_SESSION_REPORT_PATH = '/api/desktop-sessions/report';
+const DESKTOP_TURN_REPORT_PATH = '/api/desktop-sessions/turns/report';
+const TASK_DETAIL_PATH = '/api/marketing/tasks';
+
+/**
+ * 任务中心每日完成上限：官方当前为 3 个/天。达上限后服务端仍返回 200 但不再结算
+ * （任务停在 STARTED 或完全不变）。这里只用于展示与「遇上限即停」的判断，不做硬拦截
+ * —— 真实额度以服务端为准，避免本地估算与上游不一致时误伤。
+ */
+const DAILY_TASK_LIMIT = 3;
+/** 官方 watchTaskCompletion 的确认节奏（毫秒）。 */
+const CONFIRM_OFFSETS_MS = [0, 1000, 3000, 7000, 12000];
+
 /** 未安装千问办公客户端时跳转的下载页。 */
 export const CLIENT_DOWNLOAD_URL =
   'https://qwenwork.cn/download?utm_source=rentuibang&utm_content=banner4560';
@@ -448,6 +469,8 @@ export function createTaskCenter({ runtimes, accountPool, fetchImpl, logger }) {
         pointsEarned: tasks
           .filter((t) => t.state === 'completed')
           .reduce((sum, t) => sum + t.completionRewards.points, 0),
+        // 待完成=可发起（含仅客户端），与「今日已完成」同口径供前端展示
+        pending: tasks.filter((t) => t.state === 'available').length,
       };
       return { campaign, tasks, summary, account };
     },
@@ -513,6 +536,454 @@ export function createTaskCenter({ runtimes, accountPool, fetchImpl, logger }) {
         }
       }
       return { claimed: results.filter((r) => r.ok).length, results, account: listing.account };
+    },
+
+    /**
+     * 一键完成：只用于「浏览器可直接完成」的任务（allowed_platforms 未限制，或含 web）。
+     *
+     * 原理（对齐官方桌面客户端 watchTaskCompletion 的真实判定）：
+     *   1. pending 登记，预留奖励库存（与官方发起一致）；
+     *   2. 生成一个会话 id，向 /api/desktop-sessions/report 上报会话并携带
+     *      marketing_task_id —— 这是「任务与会话绑定」的关键字段；
+     *   3. 向 /api/desktop-sessions/turns/report 上报一条 status=completed 的回合；
+     *   4. 回查 /api/marketing/tasks/{id}，确认 latest_execution_status/status 变为 COMPLETED。
+     * 服务端在完成时结算 completion_rewards（POINTS 等），等价于「在浏览器里跑完一轮对话」。
+     *
+     * 说明：本方法不驱动真实的模型对话，只走官方任务完成上报通道；因此不会产生对话
+     * 内容与模型消耗。仅客户端任务（allowed_platforms=[desktop]）不走这里，仍用原客户端逻辑。
+     */
+    /**
+     * 统计「今天已经完成了几个」任务（用于展示每日上限进度）。
+     *
+     * 口径（真实数据校准）：
+     *  - 「今日已完成」= 今天真正结算到账的任务。判断依据是任务带 `completion_rewards`
+     *    且其绑定会话 created_at 是今天。已结算的任务才会有 completion_rewards，
+     *    未结算（例如历史遗留或被上限挡下）的不计入。
+     *  - 「今日获得积分」= 上述今日已完成任务的 completion_rewards.points 之和。
+     *  - 「待完成」= 当前仍可发起/可完成的任务数（含仅客户端任务）。
+     *
+     * 任务详情不下发完成时间，用已完成任务绑定的 session_id 反查 /api/chat-sessions/{id}
+     * 的 created_at 判断是否今天。任何查询失败按「未知」处理，不影响其它项。
+     */
+    async countTodayCompleted(siteId, options = {}) {
+      const listing = await this.listTasks(siteId, { accountId: options.accountId });
+      const now = options.now ?? Date.now();
+      const localMidnight = new Date(now);
+      localMidnight.setHours(0, 0, 0, 0);
+      const since = localMidnight.getTime();
+
+      const doneTasks = listing.tasks.filter(
+        (t) => t.type !== 'EXTERNAL' && (t.state === 'completed' || t.claimed === true),
+      );
+      const todayCompletedTasks = [];
+      let todayPoints = 0;
+      for (const task of doneTasks) {
+        // 结算信息以列表返回的 completion_rewards 为准（任务详情接口不一定下发该字段）。
+        const cr = task.completionRewards || {};
+        const settled = (cr.points || 0) > 0 || (cr.lotteryChances || 0) > 0 || (cr.coupons || 0) > 0;
+        if (!settled) continue; // 未真正结算的任务不计入
+        // 详情只用来拿绑定会话，再用会话 created_at 判断是否今天。
+        const detail = await this.getTaskDetail(siteId, task.id, { accountId: options.accountId }).catch(() => null);
+        if (detail === null) continue;
+        const sessionId = detail.sessionId;
+        if (typeof sessionId !== 'string' || sessionId === '') continue;
+        const createdAt = await this.chatSessionCreatedAt(siteId, sessionId, { accountId: options.accountId }).catch(() => null);
+        if (createdAt === null) continue;
+        if (createdAt >= since) {
+          todayPoints += cr.points || 0;
+          todayCompletedTasks.push({
+            id: task.id,
+            name: task.name,
+            type: task.type,
+            points: cr.points || 0,
+            lotteryChances: cr.lotteryChances || 0,
+            coupons: cr.coupons || 0,
+            completionMessage: detail.completionMessage || '',
+          });
+        }
+      }
+      const pending = listing.tasks.filter((t) => t.state === 'available').length;
+      return {
+        today: todayCompletedTasks.length,
+        todayPoints,
+        pending,
+        totalCompleted: doneTasks.length,
+        todayTasks: todayCompletedTasks,
+      };
+    },
+
+    /**
+     * 按账号聚合任务进展：{ accountId, name, today, todayPoints, pending, total, completed,
+     * todayTasks, error }。用于任务中心「按账号展示」。
+     */
+    async accountProgress(siteId, account, options = {}) {
+      const accountId = account && account.id ? account.id : undefined;
+      try {
+        const listing = await this.listTasks(siteId, { accountId });
+        const prog = await this.countTodayCompleted(siteId, { accountId, now: options.now });
+        return {
+          accountId: accountId ?? null,
+          name: (account && account.name) || (account && account.username) || (accountId ?? '自动选号'),
+          today: prog.today,
+          todayPoints: prog.todayPoints,
+          pending: prog.pending,
+          total: listing.summary.total,
+          completed: listing.summary.completed,
+          todayTasks: prog.todayTasks,
+          error: null,
+        };
+      } catch (error) {
+        return {
+          accountId: accountId ?? null,
+          name: (account && account.name) || (account && account.username) || (accountId ?? '自动选号'),
+          today: 0,
+          todayPoints: 0,
+          pending: 0,
+          total: 0,
+          completed: 0,
+          todayTasks: [],
+          error: error && error.message ? error.message : String(error),
+        };
+      }
+    },
+
+    /**
+     * 多账号进展：遍历账号池里该站点的所有账号（含自动选号代表），逐账号聚合。
+     * 只读，账号数个位数，串行即可（避免同时刷新令牌引发抖动）。
+     */
+    async allAccountsProgress(siteId, options = {}) {
+      let accounts = [];
+      if (accountPool && typeof accountPool.listAccounts === 'function') {
+        const listed = await accountPool.listAccounts(siteId, { refresh: false }).catch(() => null);
+        if (listed && Array.isArray(listed.accounts)) {
+          accounts = listed.accounts
+            .filter((a) => a && a.disabled !== true)
+            .map((a) => ({ id: a.id, name: a.name || a.username || a.email || a.id, selected: a.selected === true }));
+        }
+      }
+      // 池里没有账号时退化为「自动选号」一项，保证界面可用。
+      if (accounts.length === 0) accounts = [{ id: undefined, name: '自动选号', selected: true }];
+      const rows = [];
+      for (const account of accounts) {
+        rows.push(await this.accountProgress(siteId, account, { now: options.now }));
+      }
+      const dailyLimit = options.dailyLimit ?? DAILY_TASK_LIMIT;
+      return {
+        accounts: rows.map((r) => ({ ...r, dailyLimit })),
+        dailyLimit,
+      };
+    },
+
+    /** 读会话创建时间（毫秒）。 */
+    async chatSessionCreatedAt(siteId, sessionId, options = {}) {
+      const result = await call(siteId, 'GET', `/api/chat-sessions/${encodeURIComponent(sessionId)}`, {
+        accountId: options.accountId,
+      });
+      const raw = isRecord(result.data) ? result.data : {};
+      const raw_time = typeof raw.created_at === 'string' ? raw.created_at : '';
+      const ms = raw_time === '' ? NaN : Date.parse(raw_time);
+      return Number.isFinite(ms) ? ms : null;
+    },
+
+    /**
+     * 一键完成：只用于「浏览器可直接完成」的任务（allowed_platforms 未限制，或含 web）。
+     *
+     * 原理（对齐官方客户端 watchTaskCompletion 的真实判定）：
+     *   1. pending 登记，预留奖励库存（与官方发起一致）；
+     *   2. 生成一个会话 id，向 /api/desktop-sessions/report 上报会话并携带
+     *      marketing_task_id —— 这是「任务与会话绑定」的关键字段；
+     *   3. 向 /api/desktop-sessions/turns/report 上报一条 status=completed 的回合；
+     *   4. 按官方节奏轮询 /api/marketing/tasks/{id} 确认 COMPLETED（0/1/3/7/12 秒）。
+     *
+     * ⚠️ 官方对「任务中心」有**每日完成上限（当前为 3 个/天）**。达到上限后，
+     * 服务端仍会返回 200，但任务不会被判定为完成（latest_execution_status 不变、
+     * completion_rewards 不结算）。本方法在轮询后明确区分「完成 / 命中每日上限 /
+     * 其它未完成」，避免把静默失败当成成功。
+     *
+     * 本方法不驱动真实模型对话，只走官方任务完成上报通道，因此不产生对话与模型消耗。
+     * 仅客户端任务（allowed_platforms=[desktop]）不走这里，仍用原客户端逻辑。
+     */
+    async completeBrowserTask(siteId, taskId, options = {}) {
+      if (!isSafeTaskId(taskId)) {
+        throw new TaskCenterError('任务 ID 非法。', 400, 'INVALID_TASK_ID');
+      }
+      const listing = await this.listTasks(siteId, { accountId: options.accountId });
+      const task = listing.tasks.find((t) => t.id === taskId);
+      if (task === undefined) {
+        throw new TaskCenterError('未找到该任务，可能已下线。', 404, 'TASK_NOT_FOUND');
+      }
+      if (task.type === 'EXTERNAL') {
+        throw new TaskCenterError('该任务需要在外部完成，无法一键完成。', 409, 'NOT_BROWSER_TASK');
+      }
+      // 平台白名单：未限制或包含 web 才算浏览器任务；仅 desktop 的走客户端逻辑。
+      const platforms = Array.isArray(task.platform) ? task.platform : [];
+      const browserAllowed = platforms.length === 0 || platforms.includes('web');
+      if (!browserAllowed) {
+        throw new TaskCenterError('该任务仅支持在客户端完成，请用「在客户端发起」。', 409, 'CLIENT_ONLY');
+      }
+      if (task.state === 'completed' || task.claimed) {
+        throw new TaskCenterError('该任务已完成。', 409, 'ALREADY_COMPLETED');
+      }
+      if (task.state === 'sold_out') {
+        throw new TaskCenterError('该任务奖励已领完。', 409, 'SOLD_OUT');
+      }
+      if (task.state !== 'available') {
+        throw new TaskCenterError('该任务当前不可完成（未开始或不可用）。', 409, 'NOT_EXECUTABLE');
+      }
+
+      // 1) 登记 pending（预留库存）
+      const pending = await this.pendingTask(siteId, taskId, { accountId: options.accountId });
+      if (pending.soldOut === true) {
+        throw new TaskCenterError('该任务奖励已领完。', 409, 'SOLD_OUT');
+      }
+
+      // 2) 会话上报（携带 marketing_task_id，把会话与任务绑定）
+      const sessionId = crypto.randomUUID();
+      const startedAt = new Date().toISOString();
+      const sessionTitle = options.sessionTitle ?? `DSH 一键完成 · ${task.name}`.slice(0, 50);
+      await this.reportSession(siteId, {
+        sessionId,
+        sessionName: sessionTitle,
+        marketingTaskId: taskId,
+        createdAt: startedAt,
+        updatedAt: startedAt,
+        accountId: options.accountId,
+      });
+
+      // 3) 回合上报为 completed（服务端据此结算 completion_rewards）
+      await this.reportTurn(siteId, {
+        sessionId,
+        turnId: crypto.randomUUID(),
+        promptPreview: (typeof task.prompt === 'string' && task.prompt !== '' ? task.prompt : task.name).slice(0, 200),
+        status: 'completed',
+        startedAt,
+        endedAt: new Date().toISOString(),
+        accountId: options.accountId,
+      });
+
+      // 4) 按官方节奏轮询确认（0/1/3/7/12 秒）。服务端结算有延迟，只查一次容易误判。
+      const offsets = options.pollOffsetsMs ?? CONFIRM_OFFSETS_MS;
+      const detail = await this.pollCompletion(siteId, taskId, {
+        accountId: options.accountId,
+        offsets,
+        sessionId,
+      });
+      const completed =
+        detail.latestExecutionStatus === 'COMPLETED' || detail.status === 'COMPLETED';
+
+      let limitReached = false;
+      let todayCompleted = null;
+      if (!completed) {
+        // 未完成：区分「命中每日上限」与「其它原因」。命中上限时任务会停在 STARTED
+        // （会话已绑定但未结算），此时再查一次今天的完成数用于提示。
+        limitReached = detail.latestExecutionStatus === 'STARTED' || detail.status === 'STARTED';
+        try {
+          const c = await this.countTodayCompleted(siteId, { accountId: options.accountId });
+          todayCompleted = c.today;
+        } catch {
+          /* 统计失败不影响主结果 */
+        }
+        // 没停在 STARTED 的，多半是当天额度早已用尽、服务端根本没绑上会话（null）。
+        if (!limitReached && todayCompleted !== null && todayCompleted >= DAILY_TASK_LIMIT) {
+          limitReached = true;
+        }
+      }
+
+      return {
+        taskId,
+        name: task.name,
+        sessionId,
+        completed,
+        limitReached,
+        todayCompleted,
+        dailyLimit: DAILY_TASK_LIMIT,
+        status: detail.status,
+        latestExecutionStatus: detail.latestExecutionStatus,
+        completionMessage: detail.completionMessage,
+        completionRewards: detail.completionRewards,
+        lottery: detail.lottery,
+      };
+    },
+
+    /** 轮询任务详情直到完成或超时，返回最后一次详情。 */
+    async pollCompletion(siteId, taskId, options = {}) {
+      const offsets = Array.isArray(options.offsets) && options.offsets.length > 0
+        ? options.offsets
+        : CONFIRM_OFFSETS_MS;
+      const startedAt = Date.now();
+      let last = null;
+      for (const offset of offsets) {
+        const wait = startedAt + offset - Date.now();
+        if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+        const detail = await this.getTaskDetail(siteId, taskId, { accountId: options.accountId });
+        last = detail;
+        if (detail.latestExecutionStatus === 'COMPLETED' || detail.status === 'COMPLETED') {
+          return detail;
+        }
+      }
+      return last ?? this.getTaskDetail(siteId, taskId, { accountId: options.accountId });
+    },
+
+    /**
+     * 一键完成所有「浏览器可直接完成」的任务。遇到「命中每日上限」立即停下，
+     * 不再空转消耗后续任务，并把剩余数量一并返回，前端据此给出明确提示。
+     */
+    async completeAll(siteId, options = {}) {
+      const listing = await this.listTasks(siteId, { accountId: options.accountId });
+      const candidates = listing.tasks.filter((task) => {
+        if (task.type === 'EXTERNAL') return false;
+        if (task.state !== 'available') return false;
+        const platforms = Array.isArray(task.platform) ? task.platform : [];
+        return platforms.length === 0 || platforms.includes('web');
+      });
+      const results = [];
+      let limitReached = false;
+      for (const task of candidates) {
+        try {
+          const r = await this.completeBrowserTask(siteId, task.id, { accountId: options.accountId });
+          results.push({
+            taskId: task.id,
+            name: task.name,
+            ok: r.completed,
+            completed: r.completed,
+            limitReached: r.limitReached === true,
+            message: r.completionMessage || (r.completed ? '' : r.limitReached ? '已达每日上限' : '未确认完成'),
+          });
+          if (r.limitReached === true) {
+            limitReached = true;
+            break;
+          }
+        } catch (error) {
+          results.push({
+            taskId: task.id,
+            name: task.name,
+            ok: false,
+            message: error && error.message ? error.message : String(error),
+          });
+        }
+      }
+      return {
+        completed: results.filter((r) => r.ok).length,
+        attempted: results.length,
+        remaining: Math.max(0, candidates.length - results.length),
+        limitReached,
+        dailyLimit: DAILY_TASK_LIMIT,
+        results,
+        account: listing.account,
+      };
+    },
+
+    /**
+     * 多账号「每日自动完成」：遍历账号池该站点所有账号，每个账号跑一遍 completeAll，
+     * 直到各自命中每日上限。返回逐账号结果，供后台定时任务与「启动时补跑」使用。
+     *
+     * 说明：completeAll 内部已按「遇上限即停」处理，因此这里对每个账号只需要调一次。
+     */
+    async completeAllAccounts(siteId, options = {}) {
+      let accounts = [];
+      if (accountPool && typeof accountPool.listAccounts === 'function') {
+        const listed = await accountPool.listAccounts(siteId, { refresh: false }).catch(() => null);
+        if (listed && Array.isArray(listed.accounts)) {
+          accounts = listed.accounts
+            .filter((a) => a && a.disabled !== true && a.reauthRequired !== true)
+            .map((a) => ({ id: a.id, name: a.name || a.username || a.email || a.id }));
+        }
+      }
+      if (accounts.length === 0) accounts = [{ id: undefined, name: '自动选号' }];
+      const rows = [];
+      for (const account of accounts) {
+        try {
+          const r = await this.completeAll(siteId, { accountId: account.id });
+          rows.push({
+            accountId: account.id ?? null,
+            name: account.name,
+            completed: r.completed,
+            attempted: r.attempted,
+            limitReached: r.limitReached,
+            remaining: r.remaining,
+            error: null,
+          });
+        } catch (error) {
+          rows.push({
+            accountId: account.id ?? null,
+            name: account.name,
+            completed: 0,
+            error: error && error.message ? error.message : String(error),
+          });
+        }
+      }
+      return {
+        accounts: rows,
+        totalCompleted: rows.reduce((sum, r) => sum + (r.completed || 0), 0),
+        ranAt: new Date().toISOString(),
+      };
+    },
+
+    /** 读取单个任务详情（/api/marketing/tasks/{id}），用于完成态回查。 */
+    async getTaskDetail(siteId, taskId, options = {}) {
+      if (!isSafeTaskId(taskId)) {
+        throw new TaskCenterError('任务 ID 非法。', 400, 'INVALID_TASK_ID');
+      }
+      const result = await call(
+        siteId,
+        'GET',
+        `${TASK_DETAIL_PATH}/${encodeURIComponent(taskId)}`,
+        { accountId: options.accountId },
+      );
+      const raw = isRecord(result.data) ? result.data : {};
+      const cr = isRecord(raw.completion_rewards) ? raw.completion_rewards : {};
+      const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+      const lotteryId = typeof cr.lottery_id === 'string' ? cr.lottery_id : '';
+      const lotteryChances = num(cr.lottery_chances);
+      return {
+        taskId,
+        sessionId: typeof raw.session_id === 'string' ? raw.session_id : null,
+        status: typeof raw.status === 'string' ? raw.status : '',
+        latestExecutionStatus:
+          typeof raw.latest_execution_status === 'string' ? raw.latest_execution_status : '',
+        completionMessage: typeof raw.completion_message === 'string' ? raw.completion_message : '',
+        completionRewards: {
+          points: num(cr.points),
+          coupons: num(cr.coupons),
+          lotteryChances,
+          lotteryId,
+        },
+        lottery:
+          lotteryChances > 0 && lotteryId !== '' ? { id: lotteryId, chances: lotteryChances } : null,
+      };
+    },
+
+    /** 上报会话（/api/desktop-sessions/report）。完成判定的绑定字段是 marketing_task_id。 */
+    async reportSession(siteId, params) {
+      const body = {
+        session_id: params.sessionId,
+        session_name: params.sessionName,
+        marketing_task_id: params.marketingTaskId,
+        created_at: params.createdAt,
+        updated_at: params.updatedAt,
+      };
+      await call(siteId, 'POST', DESKTOP_SESSION_REPORT_PATH, {
+        json: true,
+        body,
+        accountId: params.accountId,
+      });
+    },
+
+    /** 上报回合终态（/api/desktop-sessions/turns/report），status=completed 触发结算。 */
+    async reportTurn(siteId, params) {
+      const body = {
+        session_id: params.sessionId,
+        turn_id: params.turnId,
+        prompt_preview: params.promptPreview,
+        status: params.status,
+        started_at: params.startedAt,
+        ended_at: params.endedAt,
+      };
+      await call(siteId, 'POST', DESKTOP_TURN_REPORT_PATH, {
+        json: true,
+        body,
+        accountId: params.accountId,
+      });
     },
 
     /**

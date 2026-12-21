@@ -169,7 +169,8 @@ check('client 有在客户端发起按钮', client.includes('tcLaunch:') && clie
 check('client 有在浏览器发起按钮', client.includes('tcWebStart:'));
 check('launch 测试存在', fs.existsSync(path.join(root, 'test', 'task-launch-mock.mjs')));
 check('未装客户端跳下载页', tasksSrc.includes('CLIENT_DOWNLOAD_URL') && tasksSrc.includes('qwenwork.cn/download?utm_source=rentuibang&utm_content=banner4560'));
-check('无客户端文案', client.includes('tcNoClient:') && client.includes('client-not-installed'));
+// 逐任务「在客户端发起」入口已随任务列表移除；未装客户端的检测与下载页降级保留在后端路由
+check('无客户端降级在后端路由', fs.readFileSync(path.join(root,'src','task-routes.js'),'utf8').includes('client-not-installed') && tasksSrc.includes('CLIENT_DOWNLOAD_URL'));
 check('客户端检测函数', launcherSrc.includes('detectQwenWorkClient'));
 
 // 源码不再引用旧的包名

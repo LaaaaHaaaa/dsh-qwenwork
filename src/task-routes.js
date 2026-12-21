@@ -1,9 +1,15 @@
 /**
  * 任务中心 HTTP 路由（与面板路由同一前缀 /plugins/dsh-qwenwork，由 index.js 统一派发）：
  *   GET  /task-center              ?site=cn[&accountId=…]  读取指定账号的任务列表与汇总
+ *   GET  /task-center/progress     ?site=cn[&accountId=…]  今日已完成数 / 每日上限（当前 3）
+ *   GET  /task-center/accounts-progress ?site=cn            按账号聚合：今日完成/积分/待完成/明细
+ *   GET  /task-center/auto-status                           每日 9 点自动完成：开关/上次结果
+ *   POST /task-center/auto-run     {}                        立即执行一轮自动完成（全账号）
  *   POST /task-center/pending      {site, taskId, accountId?}   登记发起（pending，库存校验）
  *   POST /task-center/claim        {site, taskId, accountId?}   领取已完成任务奖励
  *   POST /task-center/claim-all    {site, accountId?}          一键领取该账号所有已完成任务奖励
+ *   POST /task-center/complete     {site, taskId, accountId?}   一键完成（浏览器可直接完成的任务）
+ *   POST /task-center/complete-all {site, accountId?}          一键完成全部浏览器任务（跳过仅客户端任务）
  *   POST /task-center/launch       {site, taskId, accountId?, autoSend?}  客户端发起
  * accountId 省略时沿用自动选号；带上后读写都固定用该账号，任务进度按账号独立。
  * 仅允许 owner principal。
@@ -158,6 +164,26 @@ export function createTaskCenterRoutesHandler(deps) {
         return true;
       }
 
+      if (pathname === `${TASK_ROUTE_PREFIX}/progress` && method === 'GET') {
+        let site = 'cn';
+        let parsed = { ok: true, accountId: undefined };
+        try {
+          const params = req.url ? new URL(req.url, 'http://localhost').searchParams : null;
+          const q = params ? params.get('site') : null;
+          if (q) site = q;
+          parsed = accountIdOf(params ? params.get('accountId') : null);
+        } catch {
+          /* 保持默认 */
+        }
+        if (!parsed.ok) {
+          sendJson(res, 400, { error: 'invalid-request', message: parsed.message });
+          return true;
+        }
+        const progress = await deps.taskCenter.countTodayCompleted(site, { accountId: parsed.accountId });
+        sendJson(res, 200, { ok: true, siteId: site, dailyLimit: 3, ...progress });
+        return true;
+      }
+
       if (pathname === `${TASK_ROUTE_PREFIX}/pending` && method === 'POST') {
         const body = await readJsonBody(req, controller.signal);
         if (typeof body.taskId !== 'string' || body.taskId === '') {
@@ -198,6 +224,74 @@ export function createTaskCenterRoutesHandler(deps) {
           return true;
         }
         const result = await deps.taskCenter.claimAll(siteOfBody(body), { accountId: parsed.accountId });
+        sendJson(res, 200, { ok: true, ...result });
+        return true;
+      }
+
+      if (pathname === `${TASK_ROUTE_PREFIX}/complete` && method === 'POST') {
+        const body = await readJsonBody(req, controller.signal);
+        if (typeof body.taskId !== 'string' || body.taskId === '') {
+          sendJson(res, 400, { error: 'invalid-request', message: '缺少 taskId' });
+          return true;
+        }
+        const parsed = accountIdOf(body.accountId);
+        if (!parsed.ok) {
+          sendJson(res, 400, { error: 'invalid-request', message: parsed.message });
+          return true;
+        }
+        const result = await deps.taskCenter.completeBrowserTask(siteOfBody(body), body.taskId, {
+          accountId: parsed.accountId,
+        });
+        sendJson(res, 200, { ok: true, ...result });
+        return true;
+      }
+
+      if (pathname === `${TASK_ROUTE_PREFIX}/complete-all` && method === 'POST') {
+        const body = await readJsonBody(req, controller.signal);
+        const parsed = accountIdOf(body.accountId);
+        if (!parsed.ok) {
+          sendJson(res, 400, { error: 'invalid-request', message: parsed.message });
+          return true;
+        }
+        const result = await deps.taskCenter.completeAll(siteOfBody(body), { accountId: parsed.accountId });
+        sendJson(res, 200, { ok: true, ...result });
+        return true;
+      }
+
+      if (pathname === `${TASK_ROUTE_PREFIX}/accounts-progress` && method === 'GET') {
+        let site = 'cn';
+        try {
+          const params = req.url ? new URL(req.url, 'http://localhost').searchParams : null;
+          const q = params ? params.get('site') : null;
+          if (q) site = q;
+        } catch {
+          /* 保持默认 */
+        }
+        const data = await deps.taskCenter.allAccountsProgress(site);
+        sendJson(res, 200, { ok: true, siteId: site, ...data });
+        return true;
+      }
+
+      if (pathname === `${TASK_ROUTE_PREFIX}/auto-status` && method === 'GET') {
+        const runner = deps.dailyRunner;
+        sendJson(res, 200, {
+          ok: true,
+          enabled: runner !== undefined && runner !== null,
+          hour: 9,
+          running: runner ? runner.isRunning() : false,
+          lastResult: runner ? runner.getLastResult() : null,
+        });
+        return true;
+      }
+
+      if (pathname === `${TASK_ROUTE_PREFIX}/auto-run` && method === 'POST') {
+        const runner = deps.dailyRunner;
+        if (runner === undefined || runner === null) {
+          sendJson(res, 409, { error: 'not-ready', message: '自动完成调度器尚未就绪' });
+          return true;
+        }
+        // 手动触发一次「每日完成」，绕过 9 点判断（强制跑一轮当前所有账号）。
+        const result = await runner.runNow();
         sendJson(res, 200, { ok: true, ...result });
         return true;
       }
