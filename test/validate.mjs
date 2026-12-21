@@ -21,7 +21,18 @@ check('exports ./locale', Boolean(pkg.exports['./locale/*.json']));
 check('exports ./icon', pkg.exports['./icon'] === './icon.svg');
 check('dsh.bundle.patch', pkg.dsh?.bundle?.patch === './cordis.patch.yml');
 check('dsh.client.platform', pkg.dsh?.client?.platform === 'web');
-check('engines.dsh', typeof pkg.engines?.dsh === 'string' && pkg.engines.dsh.startsWith('^0.3.0'));
+check('engines.dsh', pkg.engines?.dsh === '>=0.2.5 <0.4.0');
+// 指定 DSH 安装目录时，额外按宿主实际使用的 semver 选项检查区间边界。
+if (process.env.DSH_PEER_ROOT) {
+  const { createRequire } = await import('node:module');
+  const fromDsh = createRequire(path.join(process.env.DSH_PEER_ROOT, 'package.json'));
+  const semver = fromDsh('semver');
+  const flags = { includePrerelease: true };
+  check('engines.dsh accepts minimum 0.2.5', semver.satisfies('0.2.5', pkg.engines.dsh, flags));
+  check('engines.dsh accepts running 0.3.0-rc.2', semver.satisfies('0.3.0-rc.2', pkg.engines.dsh, flags));
+  check('engines.dsh rejects older 0.2.4', !semver.satisfies('0.2.4', pkg.engines.dsh, flags));
+  check('engines.dsh rejects later 0.4.0', !semver.satisfies('0.4.0', pkg.engines.dsh, flags));
+}
 check('peer dsh-llm', Boolean(pkg.peerDependencies?.['@deepseek-ai/dsh-llm']));
 check('peer schemastery', Boolean(pkg.peerDependencies?.['@deepseek-ai/schemastery']));
 for (const f of ['src', 'vendor', 'client.js', 'cordis.patch.yml', 'locale/*.json', 'docs', 'icon.svg', 'README.md']) {
