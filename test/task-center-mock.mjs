@@ -156,6 +156,142 @@ check('route non-owner 403', forb.handled && forb.status === 403);
 const notMine = await call('/plugins/dsh-qwenwork/status');
 check('route ignores other paths', notMine.handled === false);
 
+// —— 4) 多账号：按 accountId 固定使用该账号的凭据，读写都不落到别的账号 ——
+const perAccountCalls = [];
+const multiFetch = async (url, init) => {
+  const headers = init?.headers || {};
+  perAccountCalls.push({ url: String(url), method: init?.method ?? 'GET', auth: headers.Authorization });
+  const token = String(headers.Authorization || '').replace('Bearer ', '');
+  if (String(url).includes('/tasks?')) {
+    // 账号 A 已完成 rw_1；账号 B 一项都没完成（正是用户遇到的 bug 场景）
+    const done = token === 'token-A';
+    return new Response(JSON.stringify({
+      campaign: { alias: 'task-center', name: '任务中心', display_config: { banners: [] } },
+      tasks: [{ ...rawTask, ...(done ? { latest_execution_status: 'COMPLETED', status: 'COMPLETED', can_execute: false } : {}) }],
+      next_offset: null,
+    }), { status: 200 });
+  }
+  if (String(url).endsWith('/pending')) return new Response(JSON.stringify({ sold_out: false }), { status: 200 });
+  if (String(url).endsWith('/claim-reward')) return new Response(JSON.stringify({ status: 'COMPLETED' }), { status: 200 });
+  return new Response('{}', { status: 200 });
+};
+const poolCalls = [];
+const accountPool = {
+  async getCredentialForAccount(siteId, accountId) {
+    poolCalls.push([siteId, accountId]);
+    if (accountId === 'acc-a') return { ok: true, accountId, name: 'Alice', credential: { token: 'token-A' } };
+    if (accountId === 'acc-b') return { ok: true, accountId, name: 'Bob', credential: { token: 'token-B' } };
+    if (accountId === 'acc-dead') return { ok: false, error: 'account-unavailable', message: '该账号登录已失效', accountId };
+    return { ok: false, error: 'account-not-found', message: '未找到该账号', accountId };
+  },
+  currentRequestAccountId: () => 'acc-a',
+};
+const multi = tasksMod.createTaskCenter({
+  runtimes: new Map([['cn', { getValidCredential: async () => ({ token: 'token-AUTO' }) }]]),
+  accountPool,
+  fetchImpl: multiFetch,
+});
+const a = await multi.listTasks('cn', { accountId: 'acc-a' });
+const b = await multi.listTasks('cn', { accountId: 'acc-b' });
+check('账号 A 读到自己已完成的任务', a.tasks[0].state === 'completed' && a.summary.completed === 1 && a.account.id === 'acc-a' && a.account.name === 'Alice');
+check('账号 B 读到同一个任务未完成', b.tasks[0].state === 'available' && b.summary.completed === 0 && b.account.id === 'acc-b' && b.account.name === 'Bob');
+check('按账号读取用各自 token', perAccountCalls[0].auth === 'Bearer token-A' && perAccountCalls[1].auth === 'Bearer token-B');
+check('不带 accountId 时仍走自动选号', (await multi.listTasks('cn')).account.explicit === false && perAccountCalls[2].auth === 'Bearer token-AUTO');
+await multi.pendingTask('cn', 'rw_1', { accountId: 'acc-b' });
+check('登记发起固定用所选账号', perAccountCalls.at(-1).auth === 'Bearer token-B' && perAccountCalls.at(-1).url.endsWith('/pending'));
+await multi.claimAll('cn', { accountId: 'acc-b' });
+check('一键领取先按所选账号读列表', perAccountCalls.filter((c) => c.url.includes('/tasks?')).at(-1).auth === 'Bearer token-B');
+let unknown = null;
+try { await multi.listTasks('cn', { accountId: 'nope' }); } catch (e) { unknown = e; }
+check('未知账号返回 404 ACCOUNT_NOT_FOUND', unknown && unknown.status === 404 && unknown.code === 'ACCOUNT_NOT_FOUND');
+let dead = null;
+try { await multi.listTasks('cn', { accountId: 'acc-dead' }); } catch (e) { dead = e; }
+check('失效账号返回 401 且带账号名提示', dead && dead.status === 401 && dead.code === 'ACCOUNT_UNAVAILABLE' && String(dead.message).includes('登录已失效'));
+
+// 显式账号遇到上游 401：提示带账号名，错误码为 ACCOUNT_UNAVAILABLE；自动选号仍为 NOT_SIGNED_IN
+const authFailFetch = async (url, init) => {
+  const token = String(init?.headers?.Authorization || '').replace('Bearer ', '');
+  return new Response(JSON.stringify({ code: 'unauthorized' }), { status: 401 });
+};
+const authFail = tasksMod.createTaskCenter({
+  runtimes: new Map([['cn', { getValidCredential: async () => ({ token: 'token-AUTO' }) }]]),
+  accountPool,
+  fetchImpl: authFailFetch,
+});
+let up401 = null;
+try { await authFail.listTasks('cn', { accountId: 'acc-b' }); } catch (e) { up401 = e; }
+check('显式账号上游 401 指向该账号', up401 && up401.status === 401 && up401.code === 'ACCOUNT_UNAVAILABLE' && String(up401.message).includes('Bob'));
+let auto401 = null;
+try { await authFail.listTasks('cn'); } catch (e) { auto401 = e; }
+check('自动选号上游 401 仍是 NOT_SIGNED_IN', auto401 && auto401.status === 401 && auto401.code === 'NOT_SIGNED_IN');
+
+// 空响应体在新返回形状下仍然安全
+const emptyFetch = async () => new Response('', { status: 200 });
+const empty = tasksMod.createTaskCenter({
+  runtimes: new Map([['cn', { getValidCredential: async () => ({ token: 'token-AUTO' }) }]]),
+  accountPool,
+  fetchImpl: emptyFetch,
+});
+const emptyListing = await empty.listTasks('cn');
+check('空响应体：列表为空且仍带账号信息', emptyListing.tasks.length === 0 && emptyListing.summary.total === 0 && emptyListing.account.id === 'acc-a');
+check('空响应体：pending 视为未售罄', (await empty.pendingTask('cn', 'rw_1', { accountId: 'acc-b' })).soldOut === false);
+let emptyClaim = null;
+try { await empty.requestClaim('cn', 'rw_1', { accountId: 'acc-b' }); } catch (e) { emptyClaim = e; }
+check('空响应体：领取按完成处理', emptyClaim === null);
+
+// 路由：query / body 里的 accountId 透传到 taskCenter
+const seen = [];
+const routeHandler = routesMod.createTaskCenterRoutesHandler({
+  rootCtx: {},
+  logger: { warn() {} },
+  taskCenter: {
+    async listTasks(site, opts) { seen.push(['list', site, opts?.accountId]); return { tasks: [], summary: {}, account: { id: opts?.accountId ?? null, name: null, explicit: Boolean(opts?.accountId) } }; },
+    async pendingTask(site, id, opts) { seen.push(['pending', site, id, opts?.accountId]); return { soldOut: false }; },
+    async claimReward(site, id, opts) { seen.push(['claim', site, id, opts?.accountId]); return { status: 'COMPLETED' }; },
+    async claimAll(site, opts) { seen.push(['claimAll', site, opts?.accountId]); return { claimed: 0, results: [] }; },
+    async prepareLaunch(site, id, opts) { seen.push(['launch', site, id, opts?.accountId, opts?.autoSend]); return { task: { id, name: 'n' }, autoStartUri: 'x://y', taskCenterUri: 'z://w', launch: { web: 'https://x' } }; },
+  },
+  detectClient: () => true,
+  openUri: async () => true,
+});
+const postReq = (path, body) => {
+  const listeners = {};
+  return {
+    url: TASK_PREFIX + path, method: 'POST',
+    on(name, fn) { (listeners[name] ||= []).push(fn); },
+    destroy() {},
+    async send() { for (const fn of listeners.data || []) fn(Buffer.from(JSON.stringify(body))); for (const fn of listeners.end || []) fn(); },
+  };
+};
+const TASK_PREFIX = '/plugins/dsh-qwenwork/task-center';
+async function getRouteCall(url) {
+  const res = mockRes();
+  const handled = await routeHandler({ url, method: 'GET', on() {}, destroy() {} }, res, { principal: { kind: 'owner' } });
+  return { handled, status: res.statusCode, json: res.body ? JSON.parse(res.body) : null };
+}
+async function postCall(path, body) {
+  const req = postReq(path, body);
+  const res = mockRes();
+  const handling = routeHandler(req, res, { principal: { kind: 'owner' } });
+  await req.send();
+  await handling;
+  return { status: res.statusCode, json: res.body ? JSON.parse(res.body) : null };
+}
+const withAcc = await getRouteCall(`${TASK_PREFIX}?site=cn&accountId=acc-b`);
+check('GET 透传 accountId 并回显', withAcc.status === 200 && seen.at(-1).join('|') === 'list|cn|acc-b' && withAcc.json.accountId === 'acc-b');
+const noAcc = await getRouteCall(`${TASK_PREFIX}?site=cn`);
+const lastNoAcc = seen.at(-1);
+check('GET 不带 accountId 时不固定账号', lastNoAcc[0] === 'list' && lastNoAcc[1] === 'cn' && lastNoAcc[2] === undefined && noAcc.json.accountId === null);
+const tooLong = await getRouteCall(`${TASK_PREFIX}?site=cn&accountId=${'x'.repeat(201)}`);
+check('超长 accountId 被拒绝而不是退回自动选号', tooLong.status === 400 && seen.at(-1)[0] === 'list' && seen.at(-1)[2] === undefined);
+const wrongType = await postCall('/claim', { site: 'cn', taskId: 'rw_1', accountId: 42 });
+check('非字符串 accountId 被拒绝', wrongType.status === 400 && seen.at(-1)[0] !== 'claim');
+await postCall('/pending', { site: 'cn', taskId: 'rw_1', accountId: 'acc-b' });
+await postCall('/claim', { site: 'cn', taskId: 'rw_1', accountId: 'acc-b' });
+await postCall('/claim-all', { site: 'cn', accountId: 'acc-b' });
+await postCall('/launch', { site: 'cn', taskId: 'rw_1', accountId: 'acc-b', autoSend: false });
+check('POST 全部透传 accountId', seen.slice(-4).map((s) => s.join('|')).join(' ; ') === 'pending|cn|rw_1|acc-b ; claim|cn|rw_1|acc-b ; claimAll|cn|acc-b ; launch|cn|rw_1|acc-b|false', seen.slice(-4).map((s) => s.join('|')).join(' ; '));
+
 let pass = true;
 for (const [name, ok] of results) { console.log((ok ? '  ✓ ' : '  ✗ ') + name); if (!ok) pass = false; }
 console.log(pass ? 'TASK-CENTER PASS' : 'TASK-CENTER FAIL');

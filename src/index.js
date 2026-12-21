@@ -245,6 +245,7 @@ export function apply(ctx, config) {
 
     const taskCenter = createTaskCenter({
       runtimes,
+      accountPool,
       fetchImpl: fingerprintFetch,
       logger: ctx.logger,
     });

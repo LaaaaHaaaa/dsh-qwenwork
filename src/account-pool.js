@@ -1535,6 +1535,46 @@ export function createAccountPool(options) {
     return [...new Set(Object.values(state.accounts).map((a) => a.siteId))];
   }
 
+  /**
+   * 读取指定账号的可用凭据。不改选号偏好（preferences）与 lastSelected，也不触碰
+   * 其它账号；但与自动选号共用同一套续期与失败标记：续期成功会清掉该账号的冷却与
+   * 「需重新登录」，续期被拒会标记该账号需重新登录，从而影响后续自动选号。
+   * 账号已不存在、凭据失效或站点不匹配时返回 {ok:false,...}，由调用方决定如何提示。
+   * @param {string} siteId
+   * @param {string} accountId
+   * @returns {Promise<{ok: true, accountId: string, name: string, credential: any} | {ok: false, error: string, message: string, accountId: string}>}
+   */
+  async function getCredentialForAccount(siteId, accountId) {
+    await ensureLoaded();
+    if (typeof accountId !== 'string' || accountId === '') {
+      return { ok: false, error: 'account-not-found', message: '缺少账号 ID', accountId: '' };
+    }
+    const account = state.accounts[accountId];
+    if (account === undefined || account.siteId !== siteId) {
+      return { ok: false, error: 'account-not-found', message: '未找到该账号', accountId };
+    }
+    try {
+      const credential = await ensureFreshCredential(account);
+      if (credential === null || credential === undefined) {
+        return {
+          ok: false,
+          error: 'account-unavailable',
+          message: account.lastRefreshError || '该账号登录已失效，请重新登录',
+          accountId,
+        };
+      }
+      return {
+        ok: true,
+        accountId,
+        name: account.name || account.username || account.email || account.id,
+        credential,
+      };
+    } catch (error) {
+      await markRefreshFailure(account, error).catch(() => undefined);
+      return { ok: false, error: 'account-unavailable', message: errorText(error), accountId };
+    }
+  }
+
   function currentRequestAccountId(siteId) {
     return lastAccountForRequest.get(siteId) ?? lastSelected.get(siteId) ?? null;
   }
@@ -1554,6 +1594,7 @@ export function createAccountPool(options) {
     // 查询/管理
     listAccounts,
     sitesWithAccounts,
+    getCredentialForAccount,
     useAccount,
     removeAccount,
     setKeepAlive,

@@ -1,9 +1,11 @@
 /**
  * 任务中心 HTTP 路由（与面板路由同一前缀 /plugins/dsh-qwenwork，由 index.js 统一派发）：
- *   GET  /task-center              ?site=cn           读取任务列表与汇总
- *   POST /task-center/pending      {site, taskId}      登记发起（pending，库存校验）
- *   POST /task-center/claim        {site, taskId}      领取已完成任务奖励
- *   POST /task-center/claim-all    {site}              一键领取所有已完成任务奖励
+ *   GET  /task-center              ?site=cn[&accountId=…]  读取指定账号的任务列表与汇总
+ *   POST /task-center/pending      {site, taskId, accountId?}   登记发起（pending，库存校验）
+ *   POST /task-center/claim        {site, taskId, accountId?}   领取已完成任务奖励
+ *   POST /task-center/claim-all    {site, accountId?}          一键领取该账号所有已完成任务奖励
+ *   POST /task-center/launch       {site, taskId, accountId?, autoSend?}  客户端发起
+ * accountId 省略时沿用自动选号；带上后读写都固定用该账号，任务进度按账号独立。
  * 仅允许 owner principal。
  */
 
@@ -88,6 +90,19 @@ function siteOfBody(body) {
   return typeof body.site === 'string' && body.site !== '' ? body.site : 'cn';
 }
 
+/**
+ * 解析请求里的 accountId：缺省/空串表示沿用自动选号；类型或长度不对一律拒绝，
+ * 不能静默退回自动选号——那会把「看不到我要的账号」伪装成成功。
+ */
+function accountIdOf(value) {
+  if (value === undefined || value === null || value === '') return { ok: true, accountId: undefined };
+  if (typeof value !== 'string') return { ok: false, message: 'accountId 必须是字符串' };
+  const trimmed = value.trim();
+  if (trimmed === '') return { ok: true, accountId: undefined };
+  if (trimmed.length > 200) return { ok: false, message: 'accountId 过长' };
+  return { ok: true, accountId: trimmed };
+}
+
 function errorPayload(error) {
   if (error instanceof TaskCenterError) {
     return { status: error.status === 0 ? 502 : error.status, body: { error: error.code, message: error.message } };
@@ -122,14 +137,24 @@ export function createTaskCenterRoutesHandler(deps) {
     try {
       if (pathname === TASK_ROUTE_PREFIX && method === 'GET') {
         let site = 'cn';
+        let accountId;
+        let parsed = { ok: true, accountId: undefined };
         try {
-          const q = req.url ? new URL(req.url, 'http://localhost').searchParams.get('site') : null;
+          const params = req.url ? new URL(req.url, 'http://localhost').searchParams : null;
+          const q = params ? params.get('site') : null;
           if (q) site = q;
+          parsed = accountIdOf(params ? params.get('accountId') : null);
         } catch {
           /* 保持默认 */
         }
-        const data = await deps.taskCenter.listTasks(site);
-        sendJson(res, 200, { ok: true, siteId: site, ...data });
+        if (!parsed.ok) {
+          sendJson(res, 400, { error: 'invalid-request', message: parsed.message });
+          return true;
+        }
+        accountId = parsed.accountId;
+        const data = await deps.taskCenter.listTasks(site, { accountId });
+        // 顶层 accountId 与实际使用的账号保持一致（自动选号时为实际选中的账号）。
+        sendJson(res, 200, { ok: true, siteId: site, accountId: data.account?.id ?? accountId ?? null, ...data });
         return true;
       }
 
@@ -139,7 +164,12 @@ export function createTaskCenterRoutesHandler(deps) {
           sendJson(res, 400, { error: 'invalid-request', message: '缺少 taskId' });
           return true;
         }
-        const result = await deps.taskCenter.pendingTask(siteOfBody(body), body.taskId);
+        const parsed = accountIdOf(body.accountId);
+        if (!parsed.ok) {
+          sendJson(res, 400, { error: 'invalid-request', message: parsed.message });
+          return true;
+        }
+        const result = await deps.taskCenter.pendingTask(siteOfBody(body), body.taskId, { accountId: parsed.accountId });
         sendJson(res, 200, { ok: true, soldOut: result.soldOut });
         return true;
       }
@@ -150,14 +180,24 @@ export function createTaskCenterRoutesHandler(deps) {
           sendJson(res, 400, { error: 'invalid-request', message: '缺少 taskId' });
           return true;
         }
-        const result = await deps.taskCenter.claimReward(siteOfBody(body), body.taskId);
+        const parsed = accountIdOf(body.accountId);
+        if (!parsed.ok) {
+          sendJson(res, 400, { error: 'invalid-request', message: parsed.message });
+          return true;
+        }
+        const result = await deps.taskCenter.claimReward(siteOfBody(body), body.taskId, { accountId: parsed.accountId });
         sendJson(res, 200, { ok: true, status: result.status });
         return true;
       }
 
       if (pathname === `${TASK_ROUTE_PREFIX}/claim-all` && method === 'POST') {
         const body = await readJsonBody(req, controller.signal);
-        const result = await deps.taskCenter.claimAll(siteOfBody(body));
+        const parsed = accountIdOf(body.accountId);
+        if (!parsed.ok) {
+          sendJson(res, 400, { error: 'invalid-request', message: parsed.message });
+          return true;
+        }
+        const result = await deps.taskCenter.claimAll(siteOfBody(body), { accountId: parsed.accountId });
         sendJson(res, 200, { ok: true, ...result });
         return true;
       }
@@ -181,7 +221,12 @@ export function createTaskCenterRoutesHandler(deps) {
           });
           return true;
         }
-        const prepared = await deps.taskCenter.prepareLaunch(siteOfBody(body), body.taskId, { autoSend });
+        const parsed = accountIdOf(body.accountId);
+        if (!parsed.ok) {
+          sendJson(res, 400, { error: 'invalid-request', message: parsed.message });
+          return true;
+        }
+        const prepared = await deps.taskCenter.prepareLaunch(siteOfBody(body), body.taskId, { autoSend, accountId: parsed.accountId });
         const launched = await deps.openUri(prepared.autoStartUri);
         sendJson(res, 200, {
           ok: true,

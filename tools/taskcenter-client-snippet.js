@@ -27,6 +27,7 @@ function TaskCenterPanel({ t }) {
   const React = require("react");
   const h = React.createElement;
   const BASE = "/plugins/dsh-qwenwork/task-center";
+  const ACCOUNTS = "/plugins/dsh-qwenwork/accounts";
 
   const [state, setState] = React.useState({ phase: "loading", data: null, error: null });
   const [busy, setBusy] = React.useState("");
@@ -34,24 +35,78 @@ function TaskCenterPanel({ t }) {
   const [filter, setFilter] = React.useState("all");
   const [autoSend, setAutoSend] = React.useState(true);
   const [claimedIds, setClaimedIds] = React.useState({});
+  // 任务进度按账号独立：这里只做「看哪个账号」，不改自动选号结果。
+  const [accounts, setAccounts] = React.useState([]);
+  const [accountsLoaded, setAccountsLoaded] = React.useState(false);
+  const [accountId, setAccountId] = React.useState("");
+  const [accountError, setAccountError] = React.useState("");
+  const requestRef = React.useRef(0);
+  const accountRef = React.useRef("");
+  accountRef.current = accountId;
 
-  const load = React.useCallback(async () => {
+  const load = React.useCallback(async (targetAccountId) => {
+    const selected = targetAccountId === undefined ? accountRef.current : targetAccountId;
+    const token = ++requestRef.current;
     setState((prev) => ({ ...prev, phase: prev.data ? prev.phase : "loading", error: null }));
     try {
-      const res = await fetch(BASE, { credentials: "same-origin" });
+      const query = selected ? "?accountId=" + encodeURIComponent(selected) : "";
+      const res = await fetch(BASE + query, { credentials: "same-origin" });
       const data = await res.json().catch(() => null);
       if (!data || data.ok !== true) {
         throw new Error((data && (data.message || data.error)) || "request failed");
       }
+      // 账号已切换：丢弃旧账号的响应，避免把别的账号的进度显示出来。
+      if (token !== requestRef.current || (accountRef.current || "") !== (selected || "")) return;
       setState({ phase: "ready", data, error: null });
     } catch (e) {
+      if (token !== requestRef.current || (accountRef.current || "") !== (selected || "")) return;
       setState({ phase: "error", data: null, error: String(e && e.message ? e.message : e) });
     }
   }, []);
 
+  const loadAccounts = React.useCallback(async () => {
+    try {
+      const res = await fetch(ACCOUNTS + "?site=cn", { credentials: "same-origin" });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || data.ok !== true) {
+        throw new Error((data && (data.message || data.error)) || "request failed");
+      }
+      setAccountError("");
+      setAccountsLoaded(true);
+      setAccounts(Array.isArray(data.accounts) ? data.accounts : []);
+    } catch (e) {
+      setAccountError(String(e && e.message ? e.message : e));
+    }
+  }, []);
+
   React.useEffect(() => {
-    void load();
+    void loadAccounts();
+  }, [loadAccounts]);
+
+  React.useEffect(() => {
+    // 首次进入读一次；之后账号切换由 switchAccount 显式触发，避免重复请求。
+    void load(accountRef.current);
   }, [load]);
+
+  const switchAccount = (nextId) => {
+    const next = nextId || "";
+    if (next === accountRef.current) return;
+    setAccountId(next);
+    accountRef.current = next;
+    setNote(null);
+    setClaimedIds({});
+    void load(next);
+    // 账号列表可能已变化（新增/移除账号），切换时顺手重读一次保持下拉最新。
+    void loadAccounts();
+  };
+
+  // 所选账号被移除后回到自动选号，避免一直请求一个不存在的账号。
+  React.useEffect(() => {
+    // 账号列表已读取（哪怕变空）且所选账号不在其中：回退到自动选号。
+    if (accountId !== "" && accountsLoaded && !accounts.some((a) => a && a.id === accountId)) {
+      switchAccount("");
+    }
+  }, [accounts, accountId, accountsLoaded]);
 
   const site = "cn";
 
@@ -63,7 +118,7 @@ function TaskCenterPanel({ t }) {
         method: "POST",
         credentials: "same-origin",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ site, ...(body || {}) }),
+        body: JSON.stringify({ site, ...(accountRef.current ? { accountId: accountRef.current } : {}), ...(body || {}) }),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || data.ok !== true) {
@@ -85,7 +140,7 @@ function TaskCenterPanel({ t }) {
       const urls = task.launch || {};
       if (urls.web) window.open(urls.web, "_blank", "noopener,noreferrer");
       setNote({ kind: "success", text: t("tcOpened") });
-      await load();
+      await load(accountRef.current);
     } catch (e) {
       setNote({ kind: "error", text: String(e && e.message ? e.message : e) });
     }
@@ -117,7 +172,7 @@ function TaskCenterPanel({ t }) {
       await post("/claim", { taskId: task.id }, "claim:" + task.id);
       setClaimedIds((prev) => ({ ...prev, [task.id]: true }));
       setNote({ kind: "success", text: t("tcClaimed") });
-      await load();
+      await load(accountRef.current);
     } catch (e) {
       setNote({ kind: "error", text: String(e && e.message ? e.message : e) });
     }
@@ -132,7 +187,7 @@ function TaskCenterPanel({ t }) {
       }
       setClaimedIds((prev) => ({ ...prev, ...next }));
       setNote({ kind: "success", text: t("tcClaimedAll").replace("{n}", String(data.claimed || 0)) });
-      await load();
+      await load(accountRef.current);
     } catch (e) {
       setNote({ kind: "error", text: String(e && e.message ? e.message : e) });
     }
@@ -197,11 +252,69 @@ function TaskCenterPanel({ t }) {
       ),
     );
 
+  const accountLabel = (account) => {
+    const base = account.name || account.username || account.email || account.id;
+    const marks = [];
+    if (account.reauthRequired === true || account.excludedBy === "credential-rejected") {
+      marks.push(t("tcAccountRelogin"));
+    } else if (account.selected === true) {
+      marks.push(t("tcAccountCurrent"));
+    }
+    return marks.length > 0 ? base + "（" + marks.join(" · ") + "）" : base;
+  };
+
+  // 账号下拉：多账号时才出现；切换只改变「看哪个账号」，不改自动选号结果。
+  const accountSelector = () => {
+    if (accountError) {
+      return h(Notice, { kind: "warn" }, t("tcAccountLoadFailed") + "：" + accountError);
+    }
+    // 已固定到某个账号时始终保留下拉（即使账号只剩一个或被清空），否则出错后无路可退。
+    if (accounts.length < 2 && accountId === "") return null;
+    return h(
+      "div",
+      { style: { display: "grid", gap: "6px" } },
+      h(
+        "label",
+        {
+          style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px", fontSize: "12px", color: "var(--dsw-alias-label-secondary)" },
+        },
+        h("span", null, t("tcAccount")),
+        h(
+          "select",
+          {
+            className: "dp2-select",
+            value: accountId,
+            disabled: busy !== "",
+            "aria-label": t("tcAccount"),
+            style: { flex: "1 1 220px", minWidth: 0 },
+            onChange: (e) => switchAccount(e.target.value),
+          },
+          h("option", { key: "__auto__", value: "" }, t("tcAccountAuto")),
+          accounts.map((account) => h("option", { key: account.id, value: account.id }, accountLabel(account))),
+        ),
+      ),
+      h("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } }, t("tcAccountHint")),
+    );
+  };
+
+  // 当前展示的进度属于哪个账号：自动选号时也要说清楚，避免看错账号。
+  const currentAccount = () => {
+    const account = state.data && state.data.account;
+    const name = account && (account.name || account.id);
+    if (!name) return null;
+    return h(
+      "span",
+      { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } },
+      t("tcAccountShowing").replace("{name}", String(name)),
+    );
+  };
+
   if (state.phase === "loading") {
     return h(
       "div",
       { style: { display: "grid", gap: "12px", padding: "4px 0" } },
       promoBanner(),
+      accountSelector(),
       h("p", { style: { margin: 0, fontSize: "13px", color: "var(--dsw-alias-label-secondary)" } }, t("tcLoading")),
       h("div", { style: { height: "64px", borderRadius: "8px", background: "var(--dsw-alias-bg-layer-2)", opacity: 0.6 } }),
       h("div", { style: { height: "64px", borderRadius: "8px", background: "var(--dsw-alias-bg-layer-2)", opacity: 0.4 } }),
@@ -213,11 +326,12 @@ function TaskCenterPanel({ t }) {
       "div",
       { style: { display: "grid", gap: "12px", padding: "4px 0" } },
       promoBanner(),
+      accountSelector(),
       h(Notice, { kind: "error" }, t("tcLoadFailed") + "：" + (state.error || "")),
       h(
         "div",
         null,
-        h(Button, { size: "sm", variant: "subtle", onClick: () => void load() }, t("tcRetry")),
+        h(Button, { size: "sm", variant: "subtle", onClick: () => void load(accountRef.current) }, t("tcRetry")),
       ),
     );
   }
@@ -435,6 +549,9 @@ function TaskCenterPanel({ t }) {
     // 置顶活动广告位
     promoBanner(),
 
+    // 账号选择（多账号时）
+    accountSelector(),
+
     // 顶部：活动信息 + 进度
     h(
       "div",
@@ -451,11 +568,12 @@ function TaskCenterPanel({ t }) {
       h(
         "div",
         { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", flexWrap: "wrap" } },
-        h(
-          "div",
-          { style: { display: "grid", gap: "2px" } },
-          h("span", { style: { fontSize: "15px", fontWeight: 700, color: "var(--dsw-alias-label-primary)" } }, campaign.name || t("tabTaskCenter")),
-          campaign.description
+      h(
+        "div",
+        { style: { display: "grid", gap: "2px" } },
+        h("span", { style: { fontSize: "15px", fontWeight: 700, color: "var(--dsw-alias-label-primary)" } }, campaign.name || t("tabTaskCenter")),
+        currentAccount(),
+        campaign.description
             ? h("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } }, campaign.description)
             : null,
         ),

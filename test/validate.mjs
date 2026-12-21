@@ -117,6 +117,11 @@ check('任务中心接口为营销真实路径', fs.readFileSync(path.join(root,
 check('任务中心 mock 测试存在', fs.existsSync(path.join(root, 'test', 'task-center-mock.mjs')));
 check('任务中心 UI 渲染测试存在', fs.existsSync(path.join(root, 'test', 'taskcenter-ui-render.mjs')));
 check('任务中心按官方状态机给出 action', fs.readFileSync(path.join(root, 'src', 'tasks.js'), 'utf8').includes("action = 'goDraw'") && fs.readFileSync(path.join(root, 'src', 'tasks.js'), 'utf8').includes("action = 'claim'"));
+check('任务中心支持按账号查看进度', client.includes('tcAccount: "账号"') && client.includes('tcAccount: "Account"') && client.includes('?accountId=') && client.includes('ACCOUNTS + "?site=cn"') && client.includes('accountId: accountRef.current'));
+const taskRoutesSrc = fs.readFileSync(path.join(root, 'src', 'task-routes.js'), 'utf8');
+check('任务中心路由透传 accountId', taskRoutesSrc.includes('parsed = accountIdOf(params ? params.get(\'accountId\') : null)') && taskRoutesSrc.includes('accountId: parsed.accountId') && taskRoutesSrc.includes('if (!parsed.ok)'));
+const poolSrc = fs.readFileSync(path.join(root, 'src', 'account-pool.js'), 'utf8');
+check('账号池支持按账号取凭据', poolSrc.includes('async function getCredentialForAccount(siteId, accountId)') && poolSrc.includes('getCredentialForAccount,'));
 
 // 多账号池 / 自动选号 / 保活
 check('src 含多账号池模块', fs.existsSync(path.join(root, 'src', 'account-pool.js')));

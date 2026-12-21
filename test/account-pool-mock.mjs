@@ -325,6 +325,29 @@ check(
 );
 check('强制续期后两条凭据 token 均已轮换', tokensAfterForce[0] !== tokensBeforeForce[0] && tokensAfterForce[1] !== tokensBeforeForce[1]);
 
+// ——— 6b) 按账号读取凭据（任务中心按账号看进度用，不改自动选号）———
+const aliceRecordKey = pool._internal.state.accounts[aliceId].recordKey;
+const bobRecordKey = pool._internal.state.accounts[bobId].recordKey;
+const aliceTokenNow = credSvc.records.get(aliceRecordKey).payload.token;
+const bobTokenNow = credSvc.records.get(bobRecordKey).payload.token;
+const incumbentBefore = pool.currentRequestAccountId('cn');
+const modeBefore = pool._internal.state.preferences.mode;
+const aliceCred = await pool.getCredentialForAccount('cn', aliceId);
+check(
+  '按账号读取返回该账号自己的凭据',
+  aliceCred.ok === true && aliceCred.accountId === aliceId && aliceCred.credential.token === aliceTokenNow && aliceCred.name === 'Alice',
+  JSON.stringify({ ok: aliceCred.ok, name: aliceCred.name }),
+);
+const bobCred = await pool.getCredentialForAccount('cn', bobId);
+check('另一个账号拿到自己的凭据而不是余额更多的那个', bobCred.ok === true && bobCred.accountId === bobId && bobCred.credential.token === bobTokenNow && bobCred.credential.token !== aliceTokenNow);
+check('按账号读取不改变自动选号结果', pool.currentRequestAccountId('cn') === incumbentBefore && pool._internal.state.preferences.mode === modeBefore);
+const missingCred = await pool.getCredentialForAccount('cn', 'cn-does-not-exist');
+check('未知账号返回 account-not-found', missingCred.ok === false && missingCred.error === 'account-not-found');
+const wrongSite = await pool.getCredentialForAccount('intl', aliceId);
+check('站点不匹配返回 account-not-found', wrongSite.ok === false && wrongSite.error === 'account-not-found');
+const blankId = await pool.getCredentialForAccount('cn', '');
+check('空账号 ID 返回 account-not-found', blankId.ok === false && blankId.error === 'account-not-found');
+
 // ——— 7) 排序函数纯逻辑：同到期时间时保持当前账号（incumbent） ———
 const nowMs = Date.now();
 const deadline = nowMs + 12 * 3600_000;

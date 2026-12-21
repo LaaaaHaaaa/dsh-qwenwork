@@ -279,16 +279,41 @@ export function buildTaskCenterUri() {
 /**
  * @param {object} deps
  * @param {Map<string, any>} deps.runtimes 站点运行时（取凭据）
+ * @param {any} [deps.accountPool] 多账号池；提供时支持按 accountId 读取指定账号
  * @param {(url: string, init?: object) => Promise<Response>} [deps.fetchImpl] 复用带指纹的 fetch
  * @param {any} [deps.logger]
  */
-export function createTaskCenter({ runtimes, fetchImpl, logger }) {
+export function createTaskCenter({ runtimes, accountPool, fetchImpl, logger }) {
   const doFetch = fetchImpl ?? globalThis.fetch;
 
-  async function authFor(siteId) {
+  /**
+   * 解析本次调用要用的凭据。带 accountId 时固定使用该账号（多账号下任务完成情况
+   * 按账号独立，必须读同一个账号才能看到一致的进度）；不带时沿用自动选号结果。
+   */
+  async function authFor(siteId, accountId) {
     const runtime = runtimes.get(siteId);
     if (runtime === undefined) {
       throw new TaskCenterError('该站点未启用，请在插件设置中启用站点。', 0, 'SITE_DISABLED');
+    }
+    const explicit = typeof accountId === 'string' && accountId !== '' ? accountId : undefined;
+    if (explicit !== undefined) {
+      if (accountPool === undefined || typeof accountPool.getCredentialForAccount !== 'function') {
+        throw new TaskCenterError('当前版本不支持按账号查看任务中心。', 0, 'ACCOUNT_SELECTION_UNSUPPORTED');
+      }
+      const resolved = await accountPool.getCredentialForAccount(siteId, explicit);
+      if (!resolved || resolved.ok !== true) {
+        const notFound = resolved && resolved.error === 'account-not-found';
+        throw new TaskCenterError(
+          (resolved && resolved.message) || '未找到该账号',
+          notFound ? 404 : 401,
+          notFound ? 'ACCOUNT_NOT_FOUND' : 'ACCOUNT_UNAVAILABLE',
+        );
+      }
+      const token = resolved.credential && resolved.credential.token;
+      if (typeof token !== 'string' || token === '') {
+        throw new TaskCenterError('该账号登录已失效，请重新登录。', 401, 'ACCOUNT_UNAVAILABLE');
+      }
+      return { origin: apiOriginFor(siteId), token, accountId: resolved.accountId, accountName: resolved.name, explicit: true };
     }
     let cred;
     try {
@@ -299,11 +324,15 @@ export function createTaskCenter({ runtimes, fetchImpl, logger }) {
     if (cred === undefined || typeof cred.token !== 'string' || cred.token === '') {
       throw new TaskCenterError('未登录千问办公或登录已失效，请先到「账号与额度」登录。', 401, 'NOT_SIGNED_IN');
     }
-    return { origin: apiOriginFor(siteId), token: cred.token };
+    const autoId =
+      typeof accountPool?.currentRequestAccountId === 'function'
+        ? accountPool.currentRequestAccountId(siteId)
+        : null;
+    return { origin: apiOriginFor(siteId), token: cred.token, accountId: autoId, accountName: undefined, explicit: false };
   }
 
   async function call(siteId, method, path, options = {}) {
-    const { origin, token } = await authFor(siteId);
+    const { origin, token, accountId, accountName, explicit } = await authFor(siteId, options.accountId);
     const headers = {
       Accept: 'application/json',
       Authorization: `Bearer ${token}`,
@@ -339,7 +368,13 @@ export function createTaskCenter({ runtimes, fetchImpl, logger }) {
       /* ignore */
     }
     if (response.status === 401) {
-      throw new TaskCenterError('登录已失效，请重新登录千问办公。', 401, 'NOT_SIGNED_IN');
+      throw new TaskCenterError(
+        explicit
+          ? `账号「${accountName ?? accountId}」登录已失效，请重新登录该账号。`
+          : '登录已失效，请重新登录千问办公。',
+        401,
+        explicit ? 'ACCOUNT_UNAVAILABLE' : 'NOT_SIGNED_IN',
+      );
     }
     if (response.status === 403 || response.status === 409) {
       let code = 'FORBIDDEN';
@@ -361,27 +396,32 @@ export function createTaskCenter({ runtimes, fetchImpl, logger }) {
     if (!response.ok) {
       throw new TaskCenterError(`任务中心返回异常（HTTP ${response.status}）。`, response.status, 'HTTP');
     }
-    if (text.trim() === '') return {};
+    const account = { id: accountId ?? null, name: accountName ?? null, explicit };
+    if (text.trim() === '') return { data: {}, account };
     try {
-      return JSON.parse(text);
+      return { data: JSON.parse(text), account };
     } catch {
       throw new TaskCenterError('任务中心响应不是合法 JSON。', response.status, 'SCHEMA');
     }
   }
 
   return {
-    async listTasks(siteId) {
+    async listTasks(siteId, options = {}) {
       const tasks = [];
       let campaign = null;
       let offset = null;
       let pages = 0;
+      let account = { id: null, name: null, explicit: false };
       do {
         const suffix = offset !== null ? `&offset=${encodeURIComponent(String(offset))}` : '';
-        const data = await call(
+        const result = await call(
           siteId,
           'GET',
           `/api/marketing/v1/campaigns/${CAMPAIGN_ALIAS}/tasks?${LIST_QUERY}${suffix}`,
+          { accountId: options.accountId },
         );
+        const data = result.data;
+        if (result.account) account = result.account;
         if (campaign === null) campaign = normalizeCampaign(data.campaign);
         if (Array.isArray(data.tasks)) {
           for (const raw of data.tasks) {
@@ -409,26 +449,27 @@ export function createTaskCenter({ runtimes, fetchImpl, logger }) {
           .filter((t) => t.state === 'completed')
           .reduce((sum, t) => sum + t.completionRewards.points, 0),
       };
-      return { campaign, tasks, summary };
+      return { campaign, tasks, summary, account };
     },
 
-    async pendingTask(siteId, taskId) {
-      const data = await call(
+    async pendingTask(siteId, taskId, options = {}) {
+      const result = await call(
         siteId,
         'POST',
         `/api/marketing/v1/campaigns/${CAMPAIGN_ALIAS}/tasks/${encodeURIComponent(taskId)}/pending`,
-        { csrf: true, json: true, body: {} },
+        { csrf: true, json: true, body: {}, accountId: options.accountId },
       );
-      return { soldOut: data.sold_out === true };
+      return { soldOut: result.data.sold_out === true };
     },
 
-    async requestClaim(siteId, taskId) {
-      const data = await call(
+    async requestClaim(siteId, taskId, options = {}) {
+      const result = await call(
         siteId,
         'POST',
         `/api/marketing/v1/tasks/${encodeURIComponent(taskId)}/claim-reward`,
-        { csrf: true, json: true, body: null },
+        { csrf: true, json: true, body: null, accountId: options.accountId },
       );
+      const data = result.data;
       const status = isRecord(data) ? data.status : undefined;
       if (status !== undefined && status !== 'COMPLETED') {
         throw new TaskCenterError('任务尚未完成，暂时无法领取奖励。', 0, 'NOT_COMPLETED');
@@ -436,11 +477,11 @@ export function createTaskCenter({ runtimes, fetchImpl, logger }) {
       return { status: typeof status === 'string' ? status : 'COMPLETED' };
     },
 
-    async claimReward(siteId, taskId) {
+    async claimReward(siteId, taskId, options = {}) {
       if (!isSafeTaskId(taskId)) {
         throw new TaskCenterError('任务 ID 非法。', 400, 'INVALID_TASK_ID');
       }
-      const listing = await this.listTasks(siteId);
+      const listing = await this.listTasks(siteId, { accountId: options.accountId });
       const task = listing.tasks.find((t) => t.id === taskId);
       if (task === undefined) {
         throw new TaskCenterError('未找到该任务，可能已下线。', 404, 'TASK_NOT_FOUND');
@@ -451,16 +492,16 @@ export function createTaskCenter({ runtimes, fetchImpl, logger }) {
         }
         throw new TaskCenterError('该任务当前不可领取奖励。', 409, 'NOT_CLAIMABLE');
       }
-      return this.requestClaim(siteId, taskId);
+      return this.requestClaim(siteId, taskId, { accountId: options.accountId });
     },
 
-    async claimAll(siteId) {
-      const listing = await this.listTasks(siteId);
+    async claimAll(siteId, options = {}) {
+      const listing = await this.listTasks(siteId, { accountId: options.accountId });
       const results = [];
       for (const task of listing.tasks) {
         if (!task.claimable) continue;
         try {
-          await this.requestClaim(siteId, task.id);
+          await this.requestClaim(siteId, task.id, { accountId: options.accountId });
           results.push({ taskId: task.id, name: task.name, ok: true });
         } catch (error) {
           results.push({
@@ -471,7 +512,7 @@ export function createTaskCenter({ runtimes, fetchImpl, logger }) {
           });
         }
       }
-      return { claimed: results.filter((r) => r.ok).length, results };
+      return { claimed: results.filter((r) => r.ok).length, results, account: listing.account };
     },
 
     /**
@@ -482,7 +523,7 @@ export function createTaskCenter({ runtimes, fetchImpl, logger }) {
       if (!isSafeTaskId(taskId)) {
         throw new TaskCenterError('任务 ID 非法。', 400, 'INVALID_TASK_ID');
       }
-      const listing = await this.listTasks(siteId);
+      const listing = await this.listTasks(siteId, { accountId: options.accountId });
       const task = listing.tasks.find((t) => t.id === taskId);
       if (task === undefined) {
         throw new TaskCenterError('未找到该任务，可能已下线。', 404, 'TASK_NOT_FOUND');
@@ -495,7 +536,7 @@ export function createTaskCenter({ runtimes, fetchImpl, logger }) {
       }
       let soldOut = false;
       try {
-        const pending = await this.pendingTask(siteId, taskId);
+        const pending = await this.pendingTask(siteId, taskId, { accountId: options.accountId });
         soldOut = pending.soldOut === true;
       } catch (error) {
         // 登记失败不阻断唤起，但要把原因带回给用户

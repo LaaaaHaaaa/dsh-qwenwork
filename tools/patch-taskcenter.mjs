@@ -56,7 +56,14 @@ const ZH_ADD = `
   tcPromoBody: "完成 3 个「抽咖啡」任务可获抽奖券，每人最多 3 次抽奖机会，有机会抽中古茗爆款咖啡券（共 10 万份，每人限中 1 次）",
   tcNote: "任务可在浏览器直接发起，仅客户端任务才需用客户端发起；完成后奖励自动发放，抽奖券可在此页前往抽奖。",
   tcPoints: "积分",
-  tcLottery: "抽奖券",`;
+  tcLottery: "抽奖券",
+  tcAccount: "账号",
+  tcAccountAuto: "自动选号（当前使用）",
+  tcAccountHint: "任务完成情况按账号独立统计；切换账号可查看对应账号的任务进度。",
+  tcAccountLoadFailed: "读取账号列表失败",
+  tcAccountRelogin: "需重新登录",
+  tcAccountCurrent: "当前使用",
+  tcAccountShowing: "当前显示账号：{name}",`;
 
 const EN_ANCHOR = '  tabAdvanced: "Advanced",';
 const EN_ADD = `
@@ -104,7 +111,14 @@ const EN_ADD = `
   tcPromoBody: "Complete 3 “Coffee draw” tasks to earn draw tickets — up to 3 draws per user for a chance to win a GuMing coffee voucher (100,000 available, max 1 per user).",
   tcNote: "Tasks can be started directly in the browser; only client-only tasks use the desktop client. Rewards are granted automatically on completion, and lottery tickets can be drawn here.",
   tcPoints: "pts",
-  tcLottery: "Lottery ticket",`;
+  tcLottery: "Lottery ticket",
+  tcAccount: "Account",
+  tcAccountAuto: "Auto-selected (in use)",
+  tcAccountHint: "Task progress is tracked per account; switch accounts to see each account's progress.",
+  tcAccountLoadFailed: "Could not load the account list",
+  tcAccountRelogin: "Needs re-login",
+  tcAccountCurrent: "In use",
+  tcAccountShowing: "Showing account: {name}",`;
 
 const TABS_ANCHOR = `        {
           id: "models",

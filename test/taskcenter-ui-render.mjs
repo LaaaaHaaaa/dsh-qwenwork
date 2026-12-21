@@ -65,18 +65,28 @@ const React = {
   useCallback(fn) {
     return take(() => fn);
   },
-  useEffect(fn) {
-    const cell = take(() => ({ ran: false }));
-    if (!cell.ran) {
-      cell.ran = true;
-      queueMicrotask(() => {
-        try {
-          fn();
-        } catch (e) {
-          cell.error = e;
-        }
-      });
+  useEffect(fn, deps) {
+    // 依赖变化时重跑，并先执行上一次的清理，贴近真实 effect 语义
+    // （账号被移除后的回退 effect 依赖这个）。
+    const cell = take(() => ({ deps: undefined, cleanup: undefined, pending: null }));
+    const sameDeps =
+      Array.isArray(deps) && Array.isArray(cell.deps) &&
+      deps.length === cell.deps.length && deps.every((d, i) => d === cell.deps[i]);
+    if (sameDeps) return;
+    cell.deps = deps;
+    if (typeof cell.cleanup === 'function') {
+      try { cell.cleanup(); } catch { /* ignore */ }
+      cell.cleanup = undefined;
     }
+    cell.pending = () => {
+      try {
+        const cleanup = fn();
+        cell.cleanup = typeof cleanup === 'function' ? cleanup : undefined;
+      } catch (e) {
+        cell.error = e;
+      }
+    };
+    queueMicrotask(cell.pending);
   },
   useRef(init) {
     return take(() => ({ current: init }));
@@ -102,6 +112,59 @@ const factory = new Function('Button', 'Notice', 'Tag', 'require', source + '\nr
 const TaskCenterPanel = factory(Button, Notice, Tag, fakeRequire);
 
 // ——— 渲染与断言工具 ———
+function walk(node, visit) {
+  if (node === null || node === undefined || node === false) return;
+  if (Array.isArray(node)) {
+    for (const n of node) walk(n, visit);
+    return;
+  }
+  if (typeof node !== 'object') return;
+  const { type, props, children } = node;
+  if (typeof type === 'function') {
+    walk(type(Object.assign({}, props, { children })), visit);
+    return;
+  }
+  visit(node);
+  walk(children && children.length ? children : props?.children, visit);
+}
+
+function findSelect(node) {
+  let hit = null;
+  walk(node, (n) => {
+    if (!hit && n.type === 'select' && n.props && n.props['aria-label'] === '账号') hit = n;
+  });
+  return hit;
+}
+
+function optionLabels(select) {
+  if (!select) return [];
+  const out = [];
+  walk(select, (n) => {
+    if (n.type === 'option') out.push({ value: n.props.value, text: renderText(n).join('') });
+  });
+  return out;
+}
+
+/** 找到 Button 组件节点本身（保留 props.onClick，不展开成内部 button）。 */
+function findButton(node, text) {
+  let hit = null;
+  const visit = (n) => {
+    if (hit || n === null || n === undefined || n === false) return;
+    if (Array.isArray(n)) {
+      for (const item of n) visit(item);
+      return;
+    }
+    if (typeof n !== 'object') return;
+    if (n.type === Button && renderText(n).join('').includes(text)) {
+      hit = n;
+      return;
+    }
+    visit(n.children && n.children.length ? n.children : n.props?.children);
+  };
+  visit(node);
+  return hit;
+}
+
 function renderText(node, out = []) {
   if (node === null || node === undefined || node === false) return out;
   if (Array.isArray(node)) {
@@ -145,27 +208,37 @@ function rowText(tree, id) {
   return renderText(row).join(' ');
 }
 
-async function renderPanel(payload) {
+async function renderPanel(payload, accountsPayload = { ok: true, accounts: [] }) {
   hookStore.clear();
   pendingUpdate = false;
   const prevFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response(JSON.stringify(payload), { status: 200 });
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    const target = String(url);
+    requests.push({ url: target, method: init?.method ?? 'GET', body: init?.body ? String(init.body) : null });
+    if (target.includes('/accounts')) return new Response(JSON.stringify(accountsPayload), { status: 200 });
+    return new Response(JSON.stringify(payload), { status: 200 });
+  };
   try {
-    let tree = null;
-    let guard = 0;
-    do {
-      pendingUpdate = false;
-      tree = withPath('root', () => TaskCenterPanel({ t }));
-      await new Promise((r) => setTimeout(r, 5));
-      guard += 1;
-    } while (pendingUpdate && guard < 12);
-    // 最后一次稳定渲染（把异步 load 的结果反映到树里）
-    pendingUpdate = false;
-    tree = withPath('root', () => TaskCenterPanel({ t }));
-    return { tree, text: renderText(tree).join(' | ') };
+    const tree = await settle();
+    return { tree, text: renderText(tree).join(' | '), requests };
   } finally {
     globalThis.fetch = prevFetch;
   }
+}
+
+/** 反复渲染到没有新的状态更新为止，返回最终稳定树。 */
+async function settle(limit = 12) {
+  let tree = null;
+  let guard = 0;
+  do {
+    pendingUpdate = false;
+    tree = withPath('root', () => TaskCenterPanel({ t }));
+    await new Promise((r) => setTimeout(r, 5));
+    guard += 1;
+  } while (pendingUpdate && guard < limit);
+  pendingUpdate = false;
+  return withPath('root', () => TaskCenterPanel({ t }));
 }
 
 const baseTask = {
@@ -260,6 +333,119 @@ const noClaim = await renderPanel({
   summary: { total: 5, completed: 3, available: 2, claimable: 0, soldOut: 0, pointsEarned: 30 },
 });
 check('无可领取任务时不显示一键领取', !noClaim.text.includes('一键领取'));
+
+// —— 多账号：账号下拉只改变「看哪个账号」，读写都带所选账号 ——
+const accountList = {
+  ok: true,
+  accounts: [
+    { id: 'acc-a', name: 'Alice', selected: true, reauthRequired: false },
+    { id: 'acc-b', name: 'Bob', selected: false, reauthRequired: false },
+    { id: 'acc-dead', name: 'Carol', selected: false, reauthRequired: true },
+  ],
+};
+const single = await renderPanel(payload, { ok: true, accounts: [accountList.accounts[0]] });
+check('单账号时不显示账号下拉', findSelect(single.tree) === null);
+
+const multi = await renderPanel(payload, accountList);
+const select = findSelect(multi.tree);
+check('多账号时显示账号下拉', select !== null);
+const labels = optionLabels(select);
+check('下拉含自动选号与全部账号', labels.map((o) => o.value).join(',') === ',acc-a,acc-b,acc-dead', JSON.stringify(labels));
+check('下拉标注当前使用与需重新登录', labels[1].text.includes('Alice') && labels[1].text.includes('当前使用') && labels[3].text.includes('Carol') && labels[3].text.includes('需重新登录'), JSON.stringify(labels));
+check('默认按自动选号读取（不带 accountId）', multi.requests.some((r) => r.url === '/plugins/dsh-qwenwork/task-center') && !multi.requests.some((r) => r.url.includes('accountId=')));
+check('面板同时读取账号列表', multi.requests.some((r) => r.url.includes('/accounts?site=cn')));
+
+// 切换到 Bob 后重新读取该账号的进度；随后领取也带上所选账号。
+// 整个交互期间保持 mock fetch 挂载，避免打到真实网络。
+hookStore.clear();
+pendingUpdate = false;
+const prevFetch = globalThis.fetch;
+const switchedRequests = [];
+globalThis.fetch = async (url, init) => {
+  const target = String(url);
+  switchedRequests.push({ url: target, method: init?.method ?? 'GET', body: init?.body ? String(init.body) : null });
+  if (target.includes('/accounts')) return new Response(JSON.stringify(accountList), { status: 200 });
+  const account = target.includes('accountId=acc-b')
+    ? { id: 'acc-b', name: 'Bob', explicit: true }
+    : { id: 'acc-a', name: 'Alice', explicit: false };
+  return new Response(JSON.stringify({ ...payload, account }), { status: 200 });
+};
+try {
+  const initial = await settle();
+  const firstSelect = findSelect(initial);
+  check('交互前已有多账号下拉', firstSelect !== null);
+  firstSelect.props.onChange({ target: { value: 'acc-b' } });
+  const afterSwitch = await settle();
+  const afterSelect = findSelect(afterSwitch);
+  check('切换后下拉停在所选账号', afterSelect !== null && afterSelect.props.value === 'acc-b');
+  check('切换后按 accountId 重新读取', switchedRequests.some((r) => r.url === '/plugins/dsh-qwenwork/task-center?accountId=acc-b'), JSON.stringify(switchedRequests.map((r) => r.url)));
+  const claimButton = findButton(findRow(afterSwitch, 't_claim'), '领取奖励');
+  check('找到可领取任务的按钮', claimButton !== null);
+  if (claimButton !== null) {
+    claimButton.props.onClick();
+    await settle();
+  }
+  const claimPost = switchedRequests.find((r) => r.method === 'POST' && r.url.endsWith('/claim'));
+  check('领取请求带所选账号', claimPost !== undefined && JSON.parse(claimPost.body).accountId === 'acc-b', JSON.stringify(claimPost));
+  check('领取后仍按所选账号刷新', switchedRequests.filter((r) => r.url.includes('accountId=acc-b')).length >= 2, JSON.stringify(switchedRequests.map((r) => r.url)));
+  check('进度区标明当前显示的账号', renderText(afterSwitch).join(' ').includes('当前显示账号：Bob'), renderText(afterSwitch).join(' ').slice(0, 160));
+
+  // 快速连切：新账号响应先到、旧账号响应后到时，只保留最后一次选择
+  const release = [];
+  globalThis.fetch = (url) => {
+    const target = String(url);
+    if (target.includes('/accounts')) return Promise.resolve(new Response(JSON.stringify(accountList), { status: 200 }));
+    const id = target.includes('acc-a') ? 'acc-a' : 'acc-dead';
+    const name = id === 'acc-a' ? 'Alice' : 'Carol';
+    return new Promise((resolve) => {
+      release.push({ id, name, resolve: () => resolve(new Response(JSON.stringify({ ...payload, account: { id, name, explicit: true } }), { status: 200 })) });
+    });
+  };
+  findSelect(withPath('root', () => TaskCenterPanel({ t }))).props.onChange({ target: { value: 'acc-a' } });
+  findSelect(withPath('root', () => TaskCenterPanel({ t }))).props.onChange({ target: { value: 'acc-dead' } });
+  check('连切产生两个未完成的任务请求', release.length === 2 && release.map((r) => r.id).join(',') === 'acc-a,acc-dead', JSON.stringify(release.map((r) => r.id)));
+  // 先到的是新账号（Carol），后到的是已被放弃的旧账号（Alice）
+  release[1].resolve();
+  await new Promise((r) => setTimeout(r, 10));
+  release[0].resolve();
+  const raced = await settle();
+  const racedText = renderText(raced).join(' ');
+  check('快速连切后只保留最后一次选择的账号', racedText.includes('当前显示账号：Carol') && !racedText.includes('当前显示账号：Alice'), racedText.slice(0, 200));
+} finally {
+  globalThis.fetch = prevFetch;
+}
+
+// 所选账号被移除（账号列表变空）后自动回到自动选号，不卡在 404 错误页
+hookStore.clear();
+pendingUpdate = false;
+const removedRequests = [];
+globalThis.fetch = async (url) => {
+  const target = String(url);
+  removedRequests.push(target);
+  if (target.includes('/accounts')) {
+    // 第一次读到完整列表，切换账号后的重读返回空列表（账号已被移除）
+    return new Response(JSON.stringify(removedRequests.filter((u) => u.includes('/accounts')).length === 1 ? accountList : { ok: true, accounts: [] }), { status: 200 });
+  }
+  if (target.includes('accountId=acc-b')) {
+    return new Response(JSON.stringify({ ok: false, error: 'ACCOUNT_NOT_FOUND', message: '未找到该账号' }), { status: 404 });
+  }
+  return new Response(JSON.stringify(payload), { status: 200 });
+};
+try {
+  findSelect(await settle()).props.onChange({ target: { value: 'acc-b' } });
+  const recovered = await settle();
+  const recoveredText = renderText(recovered).join(' ');
+  const lastStale = removedRequests.lastIndexOf('/plugins/dsh-qwenwork/task-center?accountId=acc-b');
+  const lastAuto = removedRequests.lastIndexOf('/plugins/dsh-qwenwork/task-center');
+  check('账号被移除后不再请求已删除的账号', lastStale >= 0 && lastAuto > lastStale && !recoveredText.includes('读取任务中心失败'), JSON.stringify(removedRequests));
+  check('回退后仍显示任务列表而不是错误页', recoveredText.includes('网页可做任务') && !recoveredText.includes('读取任务中心失败'), recoveredText.slice(0, 200));
+} finally {
+  globalThis.fetch = prevFetch;
+}
+
+// 账号列表读取失败：提示但不阻断任务列表
+const acctFail = await renderPanel(payload, { ok: false, message: 'boom' });
+check('账号列表失败时给出提示且任务仍显示', acctFail.text.includes('读取账号列表失败') && acctFail.text.includes('网页可做任务'));
 
 let pass = true;
 for (const [name, ok] of results) {
