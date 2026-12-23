@@ -1,9 +1,12 @@
 {
   "name": "dsh-qwenwork",
   "version": "1.0.0",
-  "private": true,
   "type": "module",
   "description": "千问办公（QwenWork）DSH 模型提供方：账号与额度、积分消耗、身份切换、模型选择、发送图片、自动续跑，并支持可留痕的桌面客户端特征模拟",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LaaaaHaaaa/dsh-qwenwork.git"
+  },
   "main": "./src/index.js",
   "engines": {
     "dsh": ">=0.2.5 <0.4.0",
