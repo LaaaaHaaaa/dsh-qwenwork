@@ -12,6 +12,19 @@ import { readPluginConfig as readBasePluginConfig } from '../vendor/dsh-qwenwork
 
 const baseDefaults = readBasePluginConfig({});
 
+/**
+ * 客户端节流默认值。
+ *
+ * 千问办公个人基础版实测为「每个模型、每个账号 4 次/分钟」（429 响应里的
+ * `details.limit = 4`）。缺省按 16s 间隔节流：4 次/分钟以内，并给上游留 1s
+ * 余量；需要更快时由用户显式调小 `pacing.minIntervalMs`（0 = 关闭）。
+ */
+export const PACING_DEFAULTS = Object.freeze({
+  enabled: true,
+  minIntervalMs: 16_000,
+  cooldownBufferMs: 1_000,
+});
+
 /** 与 Schemastery `.volatile()` 的 `{ get() }` 包装解包一致。 */
 export function unwrapVolatileConfig(raw) {
   const unwrap = (value) => {
@@ -25,6 +38,37 @@ export function unwrapVolatileConfig(raw) {
   const out = {};
   for (const [key, value] of Object.entries(root)) out[key] = unwrap(value);
   return out;
+}
+
+/**
+ * 视觉请求默认预算（覆盖 vendor 的 10 张 / 12 MiB base64）。
+ * vendor 的 maxTotalBytes 按 base64 编码后字节数计，12 MiB 只相当于约 9 MiB 原图，
+ * 高清截图两三张就会触发 IMAGE_OFFLOAD_REQUIRED 并永久省略旧图。
+ * 这里放宽到 32 张 / 32 MiB base64（约 24 MiB 原图），仍在 vendor SETTINGS_BOUNDS（64 / 64 MiB）内。
+ */
+export const IMAGE_BUDGET_DEFAULTS = Object.freeze({
+  maxTotalBytes: 32 * 1024 * 1024,
+  maxPerImageBytes: 4 * 1024 * 1024,
+  maxImages: 32,
+  pixelBudget: 4 * 1024 * 1024,
+});
+
+/**
+ * 给原始 config 补上本插件的图片预算默认值，同时保留显式配置与未知键。
+ * 未显式配置的字段必须落到本插件默认值，否则 vendor readPluginConfig 会回填它自己的 12 MiB / 10 张默认值。
+ */
+export function withImageBudgetDefaults(raw) {
+  const plain = unwrapVolatileConfig(raw);
+  const rawImages =
+    plain.images !== null && typeof plain.images === 'object' && !Array.isArray(plain.images)
+      ? plain.images
+      : {};
+  const images = { ...rawImages };
+  for (const [key, fallback] of Object.entries(IMAGE_BUDGET_DEFAULTS)) {
+    const value = rawImages[key];
+    images[key] = typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  }
+  return { ...plain, images };
 }
 
 export const FINGERPRINT_DEFAULTS = Object.freeze({
@@ -279,12 +323,12 @@ export const Config = z.object({
     .description('生成参数：maxOutputTokens 与 contextWindowTier'),
   images: z
     .object({
-      maxTotalBytes: z.number().default(baseDefaults.images.maxTotalBytes),
-      maxPerImageBytes: z.number().default(baseDefaults.images.maxPerImageBytes),
-      maxImages: z.number().default(baseDefaults.images.maxImages),
-      pixelBudget: z.number().default(baseDefaults.images.pixelBudget),
+      maxTotalBytes: z.number().default(IMAGE_BUDGET_DEFAULTS.maxTotalBytes).description('单次请求保留图片的 base64 总字节上限（默认 32 MiB = 33554432，上限 64 MiB）'),
+      maxPerImageBytes: z.number().default(IMAGE_BUDGET_DEFAULTS.maxPerImageBytes).description('单张图片请求版本的字节上限（默认 4 MiB = 4194304）'),
+      maxImages: z.number().default(IMAGE_BUDGET_DEFAULTS.maxImages).description('单次请求最多携带的图片张数，超出部分按最旧优先卸载（默认 32，上限 64）'),
+      pixelBudget: z.number().default(IMAGE_BUDGET_DEFAULTS.pixelBudget).description('单张图片像素预算（默认 4194304，即约 4MP）'),
     })
-    .default(baseDefaults.images)
+    .default({ ...IMAGE_BUDGET_DEFAULTS })
     .volatile()
     .description('视觉请求图片预算'),
   timeouts: z
@@ -321,16 +365,16 @@ export const Config = z.object({
     .description('上游限流/错误重试的单次最长等待（毫秒）'),
   pacing: z
     .object({
-      enabled: z.boolean().default(baseDefaults.pacing.enabled),
-      minIntervalMs: z.number().default(baseDefaults.pacing.minIntervalMs),
-      cooldownBufferMs: z.number().default(baseDefaults.pacing.cooldownBufferMs),
+      enabled: z.boolean().default(PACING_DEFAULTS.enabled),
+      minIntervalMs: z.number().default(PACING_DEFAULTS.minIntervalMs),
+      cooldownBufferMs: z.number().default(PACING_DEFAULTS.cooldownBufferMs),
       targetIntervalsMs: z.dict(z.number()).default({}),
       targetAliases: z.dict(z.string()).default({}),
     })
     .default({
-      enabled: baseDefaults.pacing.enabled,
-      minIntervalMs: baseDefaults.pacing.minIntervalMs,
-      cooldownBufferMs: baseDefaults.pacing.cooldownBufferMs,
+      enabled: PACING_DEFAULTS.enabled,
+      minIntervalMs: PACING_DEFAULTS.minIntervalMs,
+      cooldownBufferMs: PACING_DEFAULTS.cooldownBufferMs,
       targetIntervalsMs: {},
       targetAliases: {},
     })

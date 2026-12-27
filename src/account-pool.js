@@ -41,6 +41,7 @@ export const KEEPALIVE_INTERVAL_MS = 15 * 60_000;
 export const BALANCE_TIMER_INTERVAL_MS = 60_000;
 export const AT_RISK_WINDOW_MS = 72 * 3600_000;
 export const TRANSIENT_COOLDOWN_MS = 60_000;
+export const QUOTA_COOLDOWN_MS = 10 * 60_000;
 export const PROACTIVE_REFRESH_RETRY_COOLDOWN_MS = 5 * 60_000;
 const TOKEN_REFRESH_TIMEOUT_MS = 15_000;
 const WALLET_TIMEOUT_MS = 8_000;
@@ -155,6 +156,8 @@ export function parseWalletSnapshot(json, nowMs = Date.now()) {
 export function exclusionOf(member, nowMs) {
   if (member.reauthRequired === true) return 'credential-rejected';
   if (member.cooldownUntil !== undefined && member.cooldownUntil > nowMs) {
+    // 上游 QUOTA 失败后的冷却在界面/排序上都按「积分不足」处理。
+    if (member.cooldownReason === 'quota') return 'out-of-credit';
     return member.cooldownReason ?? 'unavailable';
   }
   if (member.balance !== undefined && member.balance !== null && member.balance.ok === true) {
@@ -701,7 +704,7 @@ export function createAccountPool(options) {
       const index = rows.findIndex((row) => row.account.id === prefs.activeAccountId);
       if (index > 0) {
         const pinned = rows[index];
-        if (pinned.usable || pinned.excludedBy === 'out-of-credit') {
+        if (pinned.usable) {
           rows.splice(index, 1);
           rows.unshift(pinned);
         }
@@ -711,14 +714,9 @@ export function createAccountPool(options) {
   }
 
   function pickFromRows(rows) {
-    const usable = rows.find((row) => row.usable);
-    if (usable) return usable;
-    // 全部不可用（比如都没积分）：仍选一个凭据未被拒绝的账号发起请求，
-    // 让上游返回真实的余额/配额错误，而不是把用户显示成「未登录」。
-    const fallback = rows.find(
-      (row) => row.excludedBy !== 'credential-rejected' && row.excludedBy !== 'unusable',
-    );
-    return fallback ?? null;
+    // 只从可用账号里选：负余额、额度冷却、需重新登录、令牌刷新退避中的账号都不应
+    // 被兜底选中继续扣费。全部不可用时返回 null，不发出请求。
+    return rows.find((row) => row.usable) ?? null;
   }
 
   // ——— 余额 ———
@@ -912,6 +910,20 @@ export function createAccountPool(options) {
     });
   }
 
+  /** 令牌续期失败/退避只覆盖普通冷却，不覆盖仍在生效的上游 QUOTA 冷却。 */
+  function setTransientCooldown(accountId, until, reason = 'unavailable') {
+    const prior = cooldowns.get(accountId);
+    if (prior && prior.reason === 'quota' && prior.until > now()) return;
+    cooldowns.set(accountId, { until, reason });
+  }
+
+  /** 续期成功清掉普通冷却，但保留仍在生效的 QUOTA 冷却（避免续期顺带解除额度冷却）。 */
+  function clearTransientCooldown(accountId) {
+    const prior = cooldowns.get(accountId);
+    if (prior && prior.reason === 'quota' && prior.until > now()) return;
+    cooldowns.delete(accountId);
+  }
+
   async function markRefreshFailure(account, error) {
     const authFailure = isAuthFailure(error);
     const message = errorText(error);
@@ -925,15 +937,14 @@ export function createAccountPool(options) {
       });
       logger?.warn?.(`dsh-qwenwork: 账号 ${account.name || account.id} 续期被拒绝，需要重新登录：${message}`);
     } else {
-      const until = now() + PROACTIVE_REFRESH_RETRY_COOLDOWN_MS;
-      cooldowns.set(account.id, { until, reason: 'unavailable' });
+      setTransientCooldown(account.id, now() + PROACTIVE_REFRESH_RETRY_COOLDOWN_MS);
       account.lastRefreshError = message;
       await persistAccountMeta(account.id, { lastRefreshError: message });
     }
   }
 
   async function markRefreshSuccess(account, credential) {
-    cooldowns.delete(account.id);
+    clearTransientCooldown(account.id);
     account.reauthRequired = false;
     account.lastRefreshError = null;
     account.lastRefreshAt = now();
@@ -1055,8 +1066,7 @@ export function createAccountPool(options) {
         const currentValid = !isTokenExpired(credential, 60_000, now());
         if (!isAuthFailure(failure) && currentValid) {
           // 提前续期遇到临时网络错误：先用仍在有效期内的凭据，并退避一段时间再试
-          const until = now() + PROACTIVE_REFRESH_RETRY_COOLDOWN_MS;
-          cooldowns.set(account.id, { until, reason: 'unavailable' });
+          setTransientCooldown(account.id, now() + PROACTIVE_REFRESH_RETRY_COOLDOWN_MS);
           account.lastRefreshError = errorText(failure);
           await persistAccountMeta(account.id, { lastRefreshError: account.lastRefreshError });
           logger?.warn?.(
@@ -1074,7 +1084,7 @@ export function createAccountPool(options) {
       }
       const next = outcome.credential;
       if (outcome.skipped === true) {
-        cooldowns.delete(account.id);
+        clearTransientCooldown(account.id);
         return next;
       }
       await markRefreshSuccess(account, next);
@@ -1180,20 +1190,24 @@ export function createAccountPool(options) {
     return pickFromRows(filtered);
   }
 
-  async function getSelectedCredential(siteId, excludeIds) {
+  /**
+   * 选号并返回本次实际拿到的凭据与账号 id（供适配器按请求归因额度失败）。
+   * 没有可用账号时返回 { credential: undefined, accountId: null }，不抛错。
+   */
+  async function readRequestCredential(siteId, excludeIds) {
     const excluded = new Set(excludeIds ?? []);
     const accounts = accountForSite(siteId);
     const maxAttempts = Math.max(1, accounts.length);
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       const row = await selectCandidate(siteId, excluded);
-      if (row === null) return undefined;
+      if (row === null) return { credential: undefined, accountId: null };
       const account = state.accounts[row.account.id] ?? row.account;
       try {
         const credential = await ensureFreshCredential(account);
         if (credential !== null && credential !== undefined) {
           lastSelected.set(siteId, account.id);
           lastAccountForRequest.set(siteId, account.id);
-          return credential;
+          return { credential, accountId: account.id };
         }
         excluded.add(account.id);
       } catch (error) {
@@ -1201,7 +1215,11 @@ export function createAccountPool(options) {
         excluded.add(account.id);
       }
     }
-    return undefined;
+    return { credential: undefined, accountId: null };
+  }
+
+  async function getSelectedCredential(siteId, excludeIds) {
+    return (await readRequestCredential(siteId, excludeIds)).credential;
   }
 
   // ——— 对外 store 接口（与 DshCredentialStore 同形） ———
@@ -1579,9 +1597,37 @@ export function createAccountPool(options) {
     return lastAccountForRequest.get(siteId) ?? lastSelected.get(siteId) ?? null;
   }
 
-  function markRequestFailure(siteId, accountId, kind = 'unavailable', cooldownMs = TRANSIENT_COOLDOWN_MS) {
+  function markRequestFailure(
+    siteId,
+    accountId,
+    kind = 'unavailable',
+    cooldownMs = kind === 'quota' ? QUOTA_COOLDOWN_MS : TRANSIENT_COOLDOWN_MS,
+  ) {
     if (typeof accountId !== 'string' || accountId === '') return;
-    cooldowns.set(accountId, { until: now() + cooldownMs, reason: kind });
+    const account = state.accounts[accountId];
+    if (account === undefined || account.siteId !== siteId) return;
+    const duration = Number.isFinite(cooldownMs) && cooldownMs > 0 ? cooldownMs : TRANSIENT_COOLDOWN_MS;
+    cooldowns.set(accountId, { until: now() + duration, reason: kind });
+  }
+
+  /**
+   * 同步判断「排除某个账号后是否还有别的可用账号」。
+   *
+   * 用于 429 / RATE_LIMIT 的换号决策：只有一个可用账号时绝不能把它冷却，
+   * 否则下一次请求会拿不到凭据（反而变成致命的 MISSING_CREDENTIAL）。
+   * 只看内存里的余额快照与冷却状态，不触发任何网络请求。
+   */
+  function hasUsableAlternate(siteId, excludeId) {
+    for (const account of accountForSite(siteId)) {
+      if (account.id === excludeId) continue;
+      if (account.disabled === true || account.reauthRequired === true) continue;
+      const cooldown = cooldowns.get(account.id);
+      if (cooldown !== undefined && cooldown.until > now()) continue;
+      const balance = balances.get(account.id);
+      if (balance !== undefined && balance !== null && balance.ok === true && balance.total <= 0) continue;
+      return true;
+    }
+    return false;
   }
 
   return {
@@ -1603,8 +1649,10 @@ export function createAccountPool(options) {
     refreshAllBalances,
     // 供适配层诊断/测试
     getCurrentCredential: getSelectedCredential,
+    readRequestCredential,
     currentRequestAccountId,
     markRequestFailure,
+    hasUsableAlternate,
     _internal: {
       get state() {
         return state;

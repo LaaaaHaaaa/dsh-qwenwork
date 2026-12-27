@@ -27,8 +27,8 @@ import {
   nextFingerprintRawConfig,
   readFingerprintConfig,
   settingsSnapshot,
-  unwrapVolatileConfig,
   validateFingerprintPatch,
+  withImageBudgetDefaults,
 } from './config.js';
 import {
   createFingerprintFetch,
@@ -48,6 +48,7 @@ import {
   sendJson,
 } from './routes.js';
 import { withModelModalitiesAdapter } from './model-modalities.js';
+import { withQuotaGuardAdapter } from './quota-guard.js';
 import { createModelInputRoutes } from './model-routes.js';
 
 export const name = 'llm-qwenwork';
@@ -58,8 +59,8 @@ export { Config };
 export const ROUTE_PREFIX = '/plugins/dsh-qwenwork';
 
 export function apply(ctx, config) {
-  const initialConfig = readPluginConfig(config);
-  const readPlainConfig = () => unwrapVolatileConfig(config);
+  const initialConfig = readPluginConfig(withImageBudgetDefaults(config));
+  const readPlainConfig = () => withImageBudgetDefaults(config);
   // 每日自动完成的调度器句柄（路由层用于「立即执行 / 查询状态」）。
   let currentDailyRunner = null;
 
@@ -174,6 +175,7 @@ export function apply(ctx, config) {
       });
 
       withModelModalitiesAdapter(adapter, { runtimes, readConfig: readPlainConfig });
+      withQuotaGuardAdapter(adapter, { accountPool, logger: ctx.logger });
       const releaseAdapter = ctx.llm.registerAdapter(providers, adapter);
       let releaseDirectory;
       try {

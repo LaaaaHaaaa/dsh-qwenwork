@@ -6,8 +6,8 @@ import assert from 'node:assert/strict';
 
 const m = await import(`${base}/src/model-modalities.js`);
 const routesMod = await import(`${base}/src/model-routes.js`);
-const { Config } = await import(`${base}/src/config.js`);
-const { QwenWorkLlmAdapter } = await import(`${base}/vendor/dsh-qwenwork-connect/dist/host/index.js`);
+const { Config, withImageBudgetDefaults, IMAGE_BUDGET_DEFAULTS } = await import(`${base}/src/config.js`);
+const { QwenWorkLlmAdapter, readPluginConfig } = await import(`${base}/vendor/dsh-qwenwork-connect/dist/host/index.js`);
 const dshLlm = await import('@deepseek-ai/dsh-llm');
 let checks = 0;
 function check(name, cond, extra = '') {
@@ -25,6 +25,16 @@ for (const bad of [{ cn: { m: [] } }, { cn: { m: ['text', 'video'] } }]) {
 }
 cfg = Config({ inputModalities: { cn: { m: ['image'] }, intl: { n: ['text', 'image'] } } });
 check('Config accepts partial image-only / both', JSON.stringify(m.readModalitiesConfig(cfg)) === JSON.stringify({ cn: { m: ['image'] }, intl: { n: ['text', 'image'] } }));
+
+// ——— default image budget overrides vendor's tight 12 MiB / 10-image defaults ———
+const cfgImageDefaults = Config({}).images.get();
+check('Config defaults to 32 images and 32 MiB total', cfgImageDefaults.maxImages === 32 && cfgImageDefaults.maxTotalBytes === 32 * 1024 * 1024);
+check('runtime vendor readPluginConfig sees new defaults when raw is empty', (() => { const b = readPluginConfig(withImageBudgetDefaults({})).images; return b.maxImages === 32 && b.maxTotalBytes === IMAGE_BUDGET_DEFAULTS.maxTotalBytes; })());
+check('runtime vendor readPluginConfig sees new defaults when config is undefined', (() => { const b = readPluginConfig(withImageBudgetDefaults(undefined)).images; return b.maxImages === 32 && b.maxTotalBytes === IMAGE_BUDGET_DEFAULTS.maxTotalBytes; })());
+check('explicit image budget fields are kept and invalid ones fall back', (() => { const b = readPluginConfig(withImageBudgetDefaults({ images: { maxImages: 5, maxTotalBytes: 8 * 1024 * 1024 } })).images; return b.maxImages === 5 && b.maxTotalBytes === 8 * 1024 * 1024; })());
+check('explicit values are still clamped to vendor bounds (64)', readPluginConfig(withImageBudgetDefaults({ images: { maxImages: 100 } })).images.maxImages === 64);
+check('volatile images group {get()} is unwrapped', (() => { const b = readPluginConfig(withImageBudgetDefaults({ images: { get: () => ({ maxImages: 12 }) } })).images; return b.maxImages === 12 && b.maxTotalBytes === 32 * 1024 * 1024; })());
+check('unrelated config keys survive image default injection', withImageBudgetDefaults({ enabledSites: ['cn'], custom: { keep: 1 } }).custom.keep === 1);
 const raw0 = { other: 42, inputModalities: { cn: { m: ['image'], kept: ['text'] }, intl: {} } };
 check('read ignores unknown/bad without mutating', m.readModalitiesConfig({ inputModalities: { xx: { m: ['image'] }, cn: { bad: [], good: ['text'] } } }).cn.good[0] === 'text');
 check('unknown site does not inherit cn override', m.effectiveModalities(raw0, 'spanish', { id: 'm', supportsImages: true }).join(',') === 'text,image');
@@ -88,7 +98,7 @@ const pricedOff = adapter.imageRequestPricing('qwenwork', 'vl-model');
 const q = pricedOff.priceImages([imageBlock])[0];
 check('pricing image off VL returns zero tokens and DSH text-only marker', q.visualTokens === 0 && q.text === dshLlm.textOnlyImageText(imageBlock.attachment), JSON.stringify(q));
 const qOffloaded = pricedOff.priceImages([{ ...imageBlock, offloaded: true }])[0];
-check('text-only override ignores upstream VL pricing even for offloaded blocks', qOffloaded.visualTokens === 0 && qOffloaded.text === dshLlm.textOnlyImageText(imageBlock.attachment));
+check('text-only override still gives offloaded blocks a recovery path (matches vendor)', qOffloaded.visualTokens === 0 && qOffloaded.text === dshLlm.offloadedImageText(imageBlock.attachment, undefined));
 const pUntouched = adapter.imageRequestPricing('qwenwork', 'untouched').priceImages([imageBlock])[0];
 check('pricing untouched VL still visual', pUntouched.visualTokens > 0);
 

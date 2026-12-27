@@ -415,7 +415,12 @@ function AccountPoolPanel({ t, siteId = "cn", runtimeState = null, onRefreshRunt
 
   // 账号池总额度：把该站点所有账号的余额汇总展示（原来只看「当前账号」，会漏掉池里其它账号）。
   const renderQuota = () => {
-    const usable = accounts.filter((a) => a && a.balance && a.balance.ok === true);
+    // 只统计余额为正的账号：负余额/零余额是真实透支或已用尽，不能计入「可用额度」，
+    // 否则一笔透支会把整个账号池总额度、健康数拉成负数。
+    const usable = accounts.filter(
+      (a) => a && a.balance && a.balance.ok === true && Number(a.balance.total) > 0,
+    );
+    const knownCount = accounts.filter((a) => a && a.balance && a.balance.ok === true).length;
     let poolTotal = 0, poolDaily = 0, poolMonthly = 0, poolLongterm = 0, poolAtRisk = 0;
     for (const a of usable) {
       const b = a.balance;
@@ -443,7 +448,7 @@ function AccountPoolPanel({ t, siteId = "cn", runtimeState = null, onRefreshRunt
     if (accountCount === 0) {
       quotaNotice = t("apPoolEmpty");
     } else if (usableCount === 0) {
-      quotaNotice = t("apPoolUnavailable");
+      quotaNotice = knownCount > 0 ? t("apPoolNoCredit") : t("apPoolUnavailable");
       quotaNoticeKind = "warn";
     }
 

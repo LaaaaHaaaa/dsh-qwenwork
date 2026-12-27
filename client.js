@@ -3396,6 +3396,7 @@ var zh = {
   apPoolAccounts: "共 {n} 个账号",
   apPoolEmpty: "账号池为空，添加账号后这里显示总额度。",
   apPoolUnavailable: "暂无法读取账号余额",
+  apPoolNoCredit: "所有账号余额不足；请充值或添加可用账号后再发起请求。",
   apPoolUsable: "{usable}/{total} 个账号余额正常",
   apQuotaWait: "正在读取当前账号额度…",
   apQuotaEmpty: "暂无可用账号。添加账号后，这里会显示当前使用的账号额度。",
@@ -3670,6 +3671,7 @@ var en = {
   apPoolAccounts: "{n} account(s)",
   apPoolEmpty: "Account pool is empty; add an account to see the total quota.",
   apPoolUnavailable: "Unable to read account balances",
+  apPoolNoCredit: "All accounts are out of credits. Top up or add another account before making requests.",
   apPoolUsable: "{usable}/{total} accounts healthy",
   apQuotaWait: "Loading the current account quota…",
   apQuotaEmpty: "No available account. Add an account to see its quota here.",
@@ -6513,7 +6515,12 @@ function AccountPoolPanel({ t, siteId = "cn", runtimeState = null, onRefreshRunt
 
   // 账号池总额度：把该站点所有账号的余额汇总展示（原来只看「当前账号」，会漏掉池里其它账号）。
   const renderQuota = () => {
-    const usable = accounts.filter((a) => a && a.balance && a.balance.ok === true);
+    // 只统计余额为正的账号：负余额/零余额是真实透支或已用尽，不能计入「可用额度」，
+    // 否则一笔透支会把整个账号池总额度、健康数拉成负数。
+    const usable = accounts.filter(
+      (a) => a && a.balance && a.balance.ok === true && Number(a.balance.total) > 0,
+    );
+    const knownCount = accounts.filter((a) => a && a.balance && a.balance.ok === true).length;
     let poolTotal = 0, poolDaily = 0, poolMonthly = 0, poolLongterm = 0, poolAtRisk = 0;
     for (const a of usable) {
       const b = a.balance;
@@ -6541,7 +6548,7 @@ function AccountPoolPanel({ t, siteId = "cn", runtimeState = null, onRefreshRunt
     if (accountCount === 0) {
       quotaNotice = t("apPoolEmpty");
     } else if (usableCount === 0) {
-      quotaNotice = t("apPoolUnavailable");
+      quotaNotice = knownCount > 0 ? t("apPoolNoCredit") : t("apPoolUnavailable");
       quotaNoticeKind = "warn";
     }
 

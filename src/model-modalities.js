@@ -165,12 +165,14 @@ export function withModelModalitiesAdapter(adapter, { runtimes, readConfig = () 
       priceImages(images) {
         const budget = runtime.config().images;
         return images.map((block) => {
+          if (block.offloaded === true) {
+            // Already offloaded by budget: keep the read-only recovery path even
+            // when the model's input type is later toggled to text-only (same as vendor).
+            return { visualTokens: 0, text: offloadedImageText(block.attachment, access(block.attachment)) };
+          }
           if (!effective.supportsImages) {
             // Image disabled: the serializer sends DSH's text-only placeholder.
             return { visualTokens: 0, text: textOnlyImageText(block.attachment) };
-          }
-          if (block.offloaded === true) {
-            return { visualTokens: 0, text: offloadedImageText(block.attachment, access(block.attachment)) };
           }
           // Image enabled on a non-VL model: the serializer now sends real
           // image bytes, so meter the same vision tokens and handle text.

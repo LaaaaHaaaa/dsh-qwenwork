@@ -4,6 +4,8 @@
 发送图片、自动续跑、联网搜索，并新增**桌面客户端特征模拟 + 本地留痕**、
 **任务中心**（浏览器任务一键完成 / 一键完成全部（**官方每日上限 3 个**，面板显示今日 X/3 并智能止损）/ 查奖 / 古茗抽咖啡活动提示 / 按账号查看任务进度；仅客户端任务仍走客户端发起）、
 **多账号登录 + 自动选号 + 登录保活**、**逐模型输入类型（文字 / 图片）与全选 / 全不选**。
+**按上游配额自动节流**：千问办公个人基础版实测为「每账号、每模型 4 次/分钟」，
+插件默认按 16s 间隔节流，并在 429 时按配额换算重试间隔、必要时换号。
 
 ## 安装
 
@@ -28,6 +30,7 @@ dsh plugin --profile web add (Resolve-Path .).Path
 | `src/tasks.js` / `src/task-routes.js` | 任务中心：官方营销接口客户端（浏览器任务一键完成 + 按账号聚合进展）+ `/plugins/dsh-qwenwork/task-center*` 路由 |
 | `src/daily-auto.js` | 每天 9 点自动完成任务（启动时补跑、同日去重），状态存 `~/.dsh/qwenwork-daily-task.json` |
 | `src/account-pool.js` / `src/account-routes.js` | 多账号池：凭据分账号存储、自动选号排序、后台保活、`/plugins/dsh-qwenwork/accounts*` 路由 |
+| `src/quota-guard.js` | 上游配额守卫：QUOTA(402) / RATE_LIMIT(429) 时冷却并让出问题账号（单账号时不冷却，避免拿不到凭据） |
 | `src/model-modalities.js` / `src/model-routes.js` | 逐模型输入类型：配置读写、有效能力解析、adapter 装饰与 `/plugins/dsh-qwenwork/model-inputs` 路由 |
 | `src/launcher.js` | 唤起千问办公客户端：仅放行插件自建的官方内部协议链接（无 shell 拼接） |
 | `vendor/dsh-qwenwork-connect/` | 内嵌协议与界面实现（MIT，已改路由前缀为 `/plugins/dsh-qwenwork`） |
@@ -38,7 +41,7 @@ dsh plugin --profile web add (Resolve-Path .).Path
 
 ```powershell
 node tools/build-client.mjs
-node test/validate.mjs && node test/model-modalities-mock.mjs && node test/models-ui-render.mjs && node test/model-inputs-panel.mjs && node test/account-pool-mock.mjs && node test/accountpool-ui-render.mjs && node test/task-center-mock.mjs && node test/taskcenter-ui-render.mjs && node test/taskcenter-accountcard-render.mjs && node test/daily-auto-mock.mjs && node test/client-sandbox.mjs
+node test/validate.mjs && node test/model-modalities-mock.mjs && node test/models-ui-render.mjs && node test/model-inputs-panel.mjs && node test/account-pool-mock.mjs && node test/accountpool-ui-render.mjs && node test/quota-guard-mock.mjs && node test/rate-limit-guard-mock.mjs && node test/pacing-quota-sim.mjs && node test/task-center-mock.mjs && node test/taskcenter-ui-render.mjs && node test/taskcenter-accountcard-render.mjs && node test/daily-auto-mock.mjs && node test/client-sandbox.mjs
 ```
 
 ## 许可

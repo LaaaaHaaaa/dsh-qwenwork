@@ -240,10 +240,13 @@ function parseUpstreamErrorText(text) {
       const code = typeof nested.code === "string" && nested.code !== "" ? nested.code : typeof nested.status === "string" && nested.status !== "" ? nested.status : typeof rec.code === "string" && rec.code !== "" ? rec.code : void 0;
       const type = typeof nested.type === "string" && nested.type !== "" ? nested.type : typeof rec.type === "string" && rec.type !== "" ? rec.type : void 0;
       const status = typeof nested.code === "number" && Number.isInteger(nested.code) && nested.code >= 400 ? nested.code : void 0;
+      const details = nested.details ?? rec.details;
+      const retryLimit = details !== null && typeof details === "object" && Number.isFinite(details.limit) && details.limit > 0 ? details.limit : void 0;
       return {
         ...status !== void 0 ? { status } : {},
         ...code !== void 0 ? { code } : {},
         ...type !== void 0 ? { type } : {},
+        ...retryLimit !== void 0 ? { retryLimit } : {},
         message: redactSecrets(message, 400)
       };
     }
@@ -257,6 +260,14 @@ var QUOTA_PATTERN = /insufficient_quota|insufficient_balance|balance_insufficien
 var CONTENT_REFUSED_PATTERN = /content_filter|content_policy|prohibited_content|safety_violation|data_inspection_failed|inappropriate content/;
 var OVERLOADED_PATTERN = /overloaded_error|overloaded|capacity|busy|unavailable|deadline_exceeded|服务繁忙/;
 var CONTEXT_OVERFLOW_PATTERN = /context_length_exceeded|prompt is too long|maximum context length|too many tokens|input length.*exceed|request entity too large|payload too large/;
+// 429 的 details.limit 是「每分钟允许的请求数」。按它换算最小重试间隔，
+// 避免沿用上游 10~14s 的 Retry-After 立刻重试、把配额窗口一直打满。
+function quotaRetryAfterMs(failure) {
+  const headerMs = typeof failure.retryAfterMs === "number" && Number.isFinite(failure.retryAfterMs) && failure.retryAfterMs > 0 ? failure.retryAfterMs : 0;
+  const limit = typeof failure.retryLimit === "number" && Number.isFinite(failure.retryLimit) && failure.retryLimit > 0 ? failure.retryLimit : 0;
+  if (limit === 0) return headerMs > 0 ? headerMs : void 0;
+  return Math.max(headerMs, Math.ceil(6e4 / limit) + 1e3);
+}
 function classifyUpstreamFailure(failure, opts = {}) {
   const status = failure.status;
   const combined = `${failure.type ?? ""} ${failure.code ?? ""} ${failure.message}`.toLowerCase();
@@ -268,7 +279,7 @@ function classifyUpstreamFailure(failure, opts = {}) {
       llmCode: "RATE_LIMIT",
       message: failure.message,
       status,
-      retryAfterMs: failure.retryAfterMs
+      retryAfterMs: quotaRetryAfterMs(failure)
     };
   }
   if (status === 402 || QUOTA_PATTERN.test(combined)) {
@@ -279,7 +290,7 @@ function classifyUpstreamFailure(failure, opts = {}) {
       llmCode: "RATE_LIMIT",
       message: failure.message,
       status,
-      retryAfterMs: failure.retryAfterMs
+      retryAfterMs: quotaRetryAfterMs(failure)
     };
   }
   if (status === 529 || status === 503 || OVERLOADED_PATTERN.test(combined)) {
@@ -1040,7 +1051,9 @@ var DEFAULT_IMAGE_MAX_COUNT = 10;
 var DEFAULT_IMAGE_MAX_DIMENSION = 8e3;
 var DEFAULT_IMAGE_PIXEL_BUDGET = 4194304;
 var DEFAULT_RETRY_MAX_DELAY_MS = 6e4;
-var DEFAULT_PACING_MIN_INTERVAL_MS = 0;
+// 千问办公个人基础版实测为「每模型 4 次/分钟」的硬配额，默认按 16s 间隔节流，
+// 既能压在 4 次/分钟以内，又给上游留 1s 余量；显式配置 0 仍可关闭。
+var DEFAULT_PACING_MIN_INTERVAL_MS = 16e3;
 var DEFAULT_PACING_COOLDOWN_BUFFER_MS = 500;
 var SETTINGS_BOUNDS = Object.freeze({
   minOutputTokens: 256,
@@ -5689,7 +5702,8 @@ var QwenWorkLlmAdapter = class extends LlmAdapter {
     const policy = resolveRetryPolicy(
       {
         mode: "normal",
-        maxRetries: 5,
+        // 4 次/分钟的配额下，5 次重试本身就会超过 1 分钟额度；3 次 + ≥16s 间隔才可能恢复。
+        maxRetries: 3,
         backoff: {
           initialDelayMs: 500,
           maxDelayMs,
